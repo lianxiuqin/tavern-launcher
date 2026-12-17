@@ -259,6 +259,80 @@ fn main() -> ExitCode {
                 )))
             }
         }
+        "gen-device-key" => {
+            let name = args.get(2).map(String::as_str).unwrap_or("Android-Device");
+            let id = tavern_core::pairing::HostIdentity::generate(name);
+            emit_json(&ApiResponse::success(serde_json::json!({
+                "device_id": format!("dev-{}", id.fingerprint),
+                "device_name": name,
+                "public_key_base64": id.public_key_base64,
+                "secret_key_base64": id.secret_key_base64,
+                "fingerprint": id.fingerprint,
+            })))
+        }
+        "sign-pair-claim" => {
+            if args.len() < 6 {
+                return emit_json(&ApiResponse::<()>::failure(CoreError::new(
+                    ErrorCode::MissingConfig,
+                    "缺少参数: sign-pair-claim <invite-json> <device-id> <device-name> <secret-b64>",
+                )));
+            }
+            let raw = match fs::read_to_string(&args[2]) {
+                Ok(s) => s,
+                Err(e) => {
+                    return emit_json(&ApiResponse::<()>::failure(CoreError::new(
+                        ErrorCode::IoError,
+                        e.to_string(),
+                    )))
+                }
+            };
+            let invite: tavern_core::pairing::PairingInvitation =
+                match serde_json::from_str(raw.trim_start_matches('\u{feff}')) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return emit_json(&ApiResponse::<()>::failure(CoreError::new(
+                            ErrorCode::InvalidJson,
+                            e.to_string(),
+                        )))
+                    }
+                };
+            match tavern_core::pairing::create_pairing_claim(&invite, &args[3], &args[4], &args[5])
+            {
+                Ok(claim) => emit_json(&ApiResponse::success(claim)),
+                Err(e) => emit_json(&ApiResponse::<()>::failure(e)),
+            }
+        }
+        "sign-auth-challenge" => {
+            if args.len() < 4 {
+                return emit_json(&ApiResponse::<()>::failure(CoreError::new(
+                    ErrorCode::MissingConfig,
+                    "缺少参数: sign-auth-challenge <challenge-json> <secret-b64>",
+                )));
+            }
+            let raw = match fs::read_to_string(&args[2]) {
+                Ok(s) => s,
+                Err(e) => {
+                    return emit_json(&ApiResponse::<()>::failure(CoreError::new(
+                        ErrorCode::IoError,
+                        e.to_string(),
+                    )))
+                }
+            };
+            let ch: tavern_core::pairing::AuthChallenge =
+                match serde_json::from_str(raw.trim_start_matches('\u{feff}')) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return emit_json(&ApiResponse::<()>::failure(CoreError::new(
+                            ErrorCode::InvalidJson,
+                            e.to_string(),
+                        )))
+                    }
+                };
+            match tavern_core::pairing::sign_auth_challenge(&ch, &args[3]) {
+                Ok(resp) => emit_json(&ApiResponse::success(resp)),
+                Err(e) => emit_json(&ApiResponse::<()>::failure(e)),
+            }
+        }
         other => {
             eprintln!("Unknown subcommand: {other}");
             ExitCode::from(2)

@@ -7,14 +7,16 @@ fn main() {
 #[cfg(windows)]
 mod ipc;
 #[cfg(windows)]
+mod lan_gateway;
+#[cfg(windows)]
 mod win_proc;
 
 #[cfg(windows)]
 mod app {
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
     use std::env;
     use std::fs;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitCode};
@@ -29,14 +31,20 @@ mod app {
 
     use tavern_core::error::{ApiResponse, CoreError, ErrorCode};
     use tavern_core::manifest::SUPPORTED_ST_VERSION;
+    use tavern_core::pairing::{
+        ChallengeResponse, HostIdentity, PairingClaim, PairingManager, RemoteAction,
+        PAIRING_PROTOCOL_VERSION,
+    };
     use tavern_core::state::{
-        EnvLifecycleState, EnvironmentRecord, FailureRecord, OperationArbiter, OperationKind,
-        OperationOutcome, OperationRequest, RuntimeEvidence, StateDocument, StateStore,
+        DeviceRole, EnvLifecycleState, EnvironmentRecord, FailureRecord, OperationArbiter,
+        OperationKind, OperationOutcome, OperationRequest, RuntimeEvidence, StateDocument,
+        StateStore,
     };
 
     use crate::ipc::{
         constant_time_eq, read_http_request, write_http_response, HttpRequest, HttpResponse,
     };
+    use crate::lan_gateway::{proxy_to_local_st, read_lan_http_request};
     use crate::win_proc::{
         inspect_process, is_loopback_port_free, probe_http_get, send_ctrl_c_helper,
         spawn_hidden_console_node, tcp_listener_owner_pid, verified_force_kill, ForceKillResult,
@@ -87,9 +95,12 @@ mod app {
         self_exe: PathBuf,
         endpoint_path: PathBuf,
         faults_path: PathBuf,
+        pairing_path: PathBuf,
         token: String,
         arbiter: OperationArbiter,
         store: StateStore,
+        pairing: Mutex<PairingManager>,
+        lan_addr: Mutex<Option<String>>,
         children: Mutex<HashMap<String, ManagedChild>>,
         faults: Mutex<Vec<FaultEvent>>,
         takeover: Mutex<TakeoverReport>,
@@ -100,6 +111,16 @@ mod app {
         fn persist(&self, req_id: &str) {
             let snap = self.arbiter.snapshot();
             let _ = self.store.save_atomic(&snap, req_id);
+        }
+
+        fn persist_pairing(&self) {
+            let pm = self.pairing.lock().unwrap();
+            if let Ok(json) = serde_json::to_string_pretty(&*pm) {
+                let tmp = self.pairing_path.with_extension("json.tmp");
+                if fs::write(&tmp, json).is_ok() {
+                    let _ = fs::rename(&tmp, &self.pairing_path);
+                }
+            }
         }
 
         fn record_fault(&self, ev: FaultEvent) {
@@ -196,6 +217,41 @@ mod app {
         request_id: Option<String>,
         #[serde(default)]
         timeout_secs: Option<u64>,
+        #[serde(default)]
+        confirmed: Option<bool>,
+    }
+
+    #[derive(Deserialize)]
+    struct LanListenReq {
+        #[serde(default)]
+        bind: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct CreateInviteReq {
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+        #[serde(default)]
+        lan_addr: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct ConfirmPairingReq {
+        claim: PairingClaim,
+        #[serde(default)]
+        grant_admin: bool,
+        #[serde(default)]
+        allowed_env_ids: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct DeviceEnvReq {
+        env_id: String,
+    }
+
+    #[derive(Deserialize)]
+    struct ChallengeReq {
+        device_id: String,
     }
 
     fn now_unix() -> u64 {
@@ -691,6 +747,7 @@ mod app {
         let req_data: ShutdownReq = serde_json::from_str(body).unwrap_or(ShutdownReq {
             request_id: None,
             timeout_secs: None,
+            confirmed: None,
         });
         let req_id = req_data
             .request_id
@@ -945,6 +1002,162 @@ mod app {
                     Err(e) => json_err(409, "Conflict", e),
                 }
             }
+            ("GET", ["api", "v1", "environments", env_id, "share-restore-preview"]) => {
+                let pm = ctx.pairing.lock().unwrap();
+                let will_restore = pm.preview_restored_devices_for_env(env_id);
+                json_ok(serde_json::json!({
+                    "env_id": env_id,
+                    "will_restore_devices": will_restore,
+                }))
+            }
+            ("POST", ["api", "v1", "lan", "listen"]) => {
+                let parsed: LanListenReq =
+                    serde_json::from_str(req.body.trim_start_matches('\u{feff}'))
+                        .unwrap_or(LanListenReq { bind: None });
+                let bind = parsed.bind.unwrap_or_else(|| "127.0.0.1:0".to_string());
+                match ensure_lan_listener(ctx, &bind) {
+                    Ok(addr) => json_ok(serde_json::json!({ "lan_addr": addr })),
+                    Err(e) => json_err(
+                        500,
+                        "Internal Server Error",
+                        CoreError::new(ErrorCode::IoError, e),
+                    ),
+                }
+            }
+            ("POST", ["api", "v1", "pairing", "invite"]) => {
+                let parsed: CreateInviteReq = serde_json::from_str(
+                    req.body.trim_start_matches('\u{feff}'),
+                )
+                .unwrap_or(CreateInviteReq {
+                    ttl_secs: None,
+                    lan_addr: None,
+                });
+                let lan_addr = parsed
+                    .lan_addr
+                    .or_else(|| ctx.lan_addr.lock().unwrap().clone())
+                    .unwrap_or_else(|| "127.0.0.1:0".to_string());
+                let ttl = parsed.ttl_secs.unwrap_or(180);
+                let invite =
+                    ctx.pairing
+                        .lock()
+                        .unwrap()
+                        .create_invitation(lan_addr, now_unix(), ttl);
+                ctx.persist_pairing();
+                json_ok(invite)
+            }
+            ("POST", ["api", "v1", "pairing", "confirm"]) => {
+                let parsed: ConfirmPairingReq =
+                    match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return json_err(
+                                400,
+                                "Bad Request",
+                                CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                            )
+                        }
+                    };
+                let allowed: BTreeSet<String> = parsed.allowed_env_ids.into_iter().collect();
+                let res = ctx.pairing.lock().unwrap().confirm_pairing(
+                    &parsed.claim,
+                    parsed.grant_admin,
+                    allowed,
+                    now_unix(),
+                );
+                match res {
+                    Ok(dev) => {
+                        ctx.persist_pairing();
+                        json_ok(dev)
+                    }
+                    Err(e) => json_err(403, "Forbidden", e),
+                }
+            }
+            ("GET", ["api", "v1", "pairing", "devices"]) => {
+                let pm = ctx.pairing.lock().unwrap();
+                json_ok(serde_json::json!({
+                    "host": {
+                        "host_id": pm.host.host_id,
+                        "host_name": pm.host.host_name,
+                        "public_key_base64": pm.host.public_key_base64,
+                        "fingerprint": pm.host.fingerprint,
+                    },
+                    "lan_addr": *ctx.lan_addr.lock().unwrap(),
+                    "devices": pm.devices,
+                    "active_sessions": pm.sessions.len(),
+                }))
+            }
+            ("POST", ["api", "v1", "pairing", "devices", device_id, "grant-env"]) => {
+                let parsed: DeviceEnvReq =
+                    match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return json_err(
+                                400,
+                                "Bad Request",
+                                CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                            )
+                        }
+                    };
+                let res = ctx
+                    .pairing
+                    .lock()
+                    .unwrap()
+                    .grant_env_access(device_id, &parsed.env_id);
+                match res {
+                    Ok(()) => {
+                        ctx.persist_pairing();
+                        json_ok(serde_json::json!({
+                            "device_id": device_id,
+                            "env_id": parsed.env_id,
+                            "granted": true,
+                        }))
+                    }
+                    Err(e) => json_err(400, "Bad Request", e),
+                }
+            }
+            ("POST", ["api", "v1", "pairing", "devices", device_id, "revoke-env"]) => {
+                let parsed: DeviceEnvReq =
+                    match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return json_err(
+                                400,
+                                "Bad Request",
+                                CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                            )
+                        }
+                    };
+                let res = ctx
+                    .pairing
+                    .lock()
+                    .unwrap()
+                    .revoke_env_access(device_id, &parsed.env_id);
+                match res {
+                    Ok(()) => {
+                        ctx.persist_pairing();
+                        json_ok(serde_json::json!({
+                            "device_id": device_id,
+                            "env_id": parsed.env_id,
+                            "revoked": true,
+                        }))
+                    }
+                    Err(e) => json_err(400, "Bad Request", e),
+                }
+            }
+            ("POST", ["api", "v1", "pairing", "devices", device_id, "unpair"]) => {
+                let res = ctx.pairing.lock().unwrap().unpair_device(device_id);
+                match res {
+                    Ok(dropped) => {
+                        ctx.persist_pairing();
+                        json_ok(serde_json::json!({
+                            "device_id": device_id,
+                            "unpaired": true,
+                            "dropped_sessions": dropped,
+                        }))
+                    }
+                    Err(e) => json_err(400, "Bad Request", e),
+                }
+            }
             ("POST", ["api", "v1", "shutdown"]) => {
                 handle_shutdown(ctx, req.body.trim_start_matches('\u{feff}'))
             }
@@ -957,6 +1170,499 @@ mod app {
                 ),
             ),
         }
+    }
+
+    fn ensure_lan_listener(ctx: &Arc<DaemonCtx>, bind_addr: &str) -> Result<String, String> {
+        let mut guard = ctx.lan_addr.lock().unwrap();
+        if let Some(existing) = guard.as_ref() {
+            return Ok(existing.clone());
+        }
+        let listener = TcpListener::bind(bind_addr)
+            .map_err(|e| format!("无法绑定局域网网关地址 {bind_addr}: {e}"))?;
+        let actual = listener
+            .local_addr()
+            .map_err(|e| e.to_string())?
+            .to_string();
+        let _ = listener.set_nonblocking(true);
+        *guard = Some(actual.clone());
+        drop(guard);
+
+        let lan_ctx = Arc::clone(ctx);
+        thread::spawn(move || {
+            while !lan_ctx.exit_requested.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let c = Arc::clone(&lan_ctx);
+                        thread::spawn(move || {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                            handle_lan_connection(&c, &mut stream);
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(30));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(actual)
+    }
+
+    fn handle_lan_connection(ctx: &Arc<DaemonCtx>, stream: &mut TcpStream) {
+        let Ok((req, raw_target)) = read_lan_http_request(stream) else {
+            return;
+        };
+
+        // S10 Decision #26/#27: Ordinary browsers / web pages cannot pair or enter LAN gateway.
+        if req.headers.contains_key("origin") {
+            write_http_response(
+                stream,
+                &json_err(
+                    403,
+                    "Forbidden",
+                    CoreError::new(
+                        ErrorCode::PermissionDenied,
+                        "普通浏览器跨源请求被拒绝，仅允许已配对 Android APK 访问",
+                    ),
+                ),
+            );
+            return;
+        }
+        let client_tag = req
+            .headers
+            .get("x-tavern-client")
+            .map(String::as_str)
+            .unwrap_or("");
+        if client_tag != "android-apk" {
+            write_http_response(
+                stream,
+                &json_err(
+                    403,
+                    "Forbidden",
+                    CoreError::new(
+                        ErrorCode::PermissionDenied,
+                        "首版仅允许 Tavern Launcher Android APK 通过软件配对接入，拒绝普通浏览器访问",
+                    ),
+                ),
+            );
+            return;
+        }
+
+        let segs: Vec<&str> = req
+            .path
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        // Live streaming reverse proxy: /lan/v1/tavern/<env_id>[/<rest...>]
+        if segs.len() >= 4 && segs[0] == "lan" && segs[1] == "v1" && segs[2] == "tavern" {
+            let env_id = segs[3].to_string();
+            let session_token = req
+                .headers
+                .get("x-tavern-session")
+                .cloned()
+                .unwrap_or_default();
+            let snap = ctx.arbiter.snapshot();
+            let Some(env_rec) = snap.environments.get(&env_id).cloned() else {
+                write_http_response(
+                    stream,
+                    &json_err(
+                        404,
+                        "Not Found",
+                        CoreError::new(ErrorCode::EnvironmentNotFound, "目标环境不存在"),
+                    ),
+                );
+                return;
+            };
+            {
+                let pm = ctx.pairing.lock().unwrap();
+                if let Err(e) = pm.authorize(
+                    &session_token,
+                    RemoteAction::EnterTavern,
+                    Some(&env_id),
+                    env_rec.lan_shared,
+                    now_unix(),
+                ) {
+                    write_http_response(stream, &json_err(403, "Forbidden", e));
+                    return;
+                }
+            }
+            if env_rec.state != EnvLifecycleState::Running {
+                write_http_response(
+                    stream,
+                    &json_err(
+                        503,
+                        "Service Unavailable",
+                        CoreError::new(ErrorCode::EnvNotStopped, "目标酒馆环境当前未运行"),
+                    ),
+                );
+                return;
+            }
+            let prefix = format!("/lan/v1/tavern/{env_id}");
+            let rest = raw_target
+                .strip_prefix(&prefix)
+                .map(|s| if s.is_empty() { "/" } else { s })
+                .unwrap_or("/");
+            let ctx_check = Arc::clone(ctx);
+            let env_check = env_id.clone();
+            let tok_check = session_token.clone();
+            if let Err(e) = proxy_to_local_st(
+                stream,
+                &req,
+                env_rec.fixed_port,
+                &env_rec.local_hostname,
+                rest,
+                move || {
+                    let shared = ctx_check
+                        .arbiter
+                        .snapshot()
+                        .environments
+                        .get(&env_check)
+                        .map(|r| r.lan_shared)
+                        .unwrap_or(false);
+                    ctx_check
+                        .pairing
+                        .lock()
+                        .unwrap()
+                        .authorize(
+                            &tok_check,
+                            RemoteAction::EnterTavern,
+                            Some(&env_check),
+                            shared,
+                            now_unix(),
+                        )
+                        .is_ok()
+                },
+            ) {
+                let _ = e;
+            }
+            return;
+        }
+
+        let resp = match (req.method.as_str(), segs.as_slice()) {
+            ("GET", ["lan", "v1", "host-identity"]) => {
+                let pm = ctx.pairing.lock().unwrap();
+                json_ok(serde_json::json!({
+                    "protocol_version": PAIRING_PROTOCOL_VERSION,
+                    "host_id": pm.host.host_id,
+                    "host_name": pm.host.host_name,
+                    "public_key_base64": pm.host.public_key_base64,
+                    "fingerprint": pm.host.fingerprint,
+                }))
+            }
+            ("POST", ["lan", "v1", "auth", "challenge"]) => {
+                let parsed: ChallengeReq =
+                    match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            write_http_response(
+                                stream,
+                                &json_err(
+                                    400,
+                                    "Bad Request",
+                                    CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                                ),
+                            );
+                            return;
+                        }
+                    };
+                match ctx
+                    .pairing
+                    .lock()
+                    .unwrap()
+                    .issue_challenge(&parsed.device_id, now_unix(), 60)
+                {
+                    Ok(ch) => json_ok(ch),
+                    Err(e) => json_err(403, "Forbidden", e),
+                }
+            }
+            ("POST", ["lan", "v1", "auth", "verify"]) => {
+                let parsed: ChallengeResponse =
+                    match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            write_http_response(
+                                stream,
+                                &json_err(
+                                    400,
+                                    "Bad Request",
+                                    CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                                ),
+                            );
+                            return;
+                        }
+                    };
+                match ctx
+                    .pairing
+                    .lock()
+                    .unwrap()
+                    .verify_challenge(&parsed, now_unix(), 3600)
+                {
+                    Ok(sess) => {
+                        ctx.persist_pairing();
+                        json_ok(sess)
+                    }
+                    Err(e) => json_err(403, "Forbidden", e),
+                }
+            }
+            ("GET", ["lan", "v1", "environments"]) => {
+                let tok = req
+                    .headers
+                    .get("x-tavern-session")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let pm = ctx.pairing.lock().unwrap();
+                let Some(sess) = pm.sessions.get(tok) else {
+                    write_http_response(
+                        stream,
+                        &json_err(
+                            401,
+                            "Unauthorized",
+                            CoreError::new(ErrorCode::DeviceNotPaired, "缺少或无效的远程会话"),
+                        ),
+                    );
+                    return;
+                };
+                if now_unix() > sess.expires_at_unix {
+                    write_http_response(
+                        stream,
+                        &json_err(
+                            401,
+                            "Unauthorized",
+                            CoreError::new(ErrorCode::ChallengeExpired, "会话已过期"),
+                        ),
+                    );
+                    return;
+                }
+                let Some(dev) = pm.devices.get(&sess.device_id) else {
+                    write_http_response(
+                        stream,
+                        &json_err(
+                            403,
+                            "Forbidden",
+                            CoreError::new(ErrorCode::DeviceNotPaired, "设备记录不存在"),
+                        ),
+                    );
+                    return;
+                };
+                if dev.revoked {
+                    write_http_response(
+                        stream,
+                        &json_err(
+                            403,
+                            "Forbidden",
+                            CoreError::new(ErrorCode::DeviceRevoked, "设备已被撤销授权"),
+                        ),
+                    );
+                    return;
+                }
+                let snap = ctx.arbiter.snapshot();
+                let mut visible = serde_json::Map::new();
+                for (id, rec) in snap.environments {
+                    let can_see = match dev.role {
+                        DeviceRole::Admin => true,
+                        DeviceRole::Standard => rec.lan_shared && dev.allowed_env_ids.contains(&id),
+                    };
+                    if can_see {
+                        visible.insert(id, serde_json::to_value(rec).unwrap());
+                    }
+                }
+                json_ok(serde_json::json!({
+                    "host_id": pm.host.host_id,
+                    "host_name": pm.host.host_name,
+                    "role": dev.role,
+                    "environments": visible,
+                }))
+            }
+            ("POST", ["lan", "v1", "admin", "environments", env_id, "start"]) => {
+                let tok = req
+                    .headers
+                    .get("x-tavern-session")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let auth = ctx
+                    .pairing
+                    .lock()
+                    .unwrap()
+                    .authorize(
+                        tok,
+                        RemoteAction::StartStopEnvironment,
+                        Some(env_id),
+                        true,
+                        now_unix(),
+                    )
+                    .map(|d| d.device_id.clone());
+                match auth {
+                    Ok(dev_id) => {
+                        let mut v: serde_json::Value =
+                            serde_json::from_str(req.body.trim_start_matches('\u{feff}'))
+                                .unwrap_or_else(|_| serde_json::json!({}));
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert(
+                                "actor_id".to_string(),
+                                serde_json::json!(format!("remote-admin:{dev_id}")),
+                            );
+                        }
+                        handle_start(ctx, env_id, &v.to_string())
+                    }
+                    Err(e) => json_err(403, "Forbidden", e),
+                }
+            }
+            ("POST", ["lan", "v1", "admin", "environments", env_id, "stop"]) => {
+                let tok = req
+                    .headers
+                    .get("x-tavern-session")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let auth = ctx
+                    .pairing
+                    .lock()
+                    .unwrap()
+                    .authorize(
+                        tok,
+                        RemoteAction::StartStopEnvironment,
+                        Some(env_id),
+                        true,
+                        now_unix(),
+                    )
+                    .map(|d| d.device_id.clone());
+                match auth {
+                    Ok(dev_id) => match stop_single_env(
+                        ctx,
+                        env_id,
+                        &format!("rstop-{}", random_hex(6)),
+                        &format!("remote-admin:{dev_id}"),
+                        30,
+                    ) {
+                        Ok(val) => json_ok(val),
+                        Err(e) => json_err(409, "Conflict", e),
+                    },
+                    Err(e) => json_err(403, "Forbidden", e),
+                }
+            }
+            ("POST", ["lan", "v1", "admin", "environments", env_id, "toggle-lan-share"]) => {
+                let tok = req
+                    .headers
+                    .get("x-tavern-session")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let auth = ctx
+                    .pairing
+                    .lock()
+                    .unwrap()
+                    .authorize(
+                        tok,
+                        RemoteAction::EditEnvironmentConfig,
+                        Some(env_id),
+                        true,
+                        now_unix(),
+                    )
+                    .map(|d| d.device_id.clone());
+                match auth {
+                    Ok(dev_id) => {
+                        let parsed: ToggleShareReq =
+                            match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    write_http_response(
+                                        stream,
+                                        &json_err(
+                                            400,
+                                            "Bad Request",
+                                            CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                                        ),
+                                    );
+                                    return;
+                                }
+                            };
+                        let req_id = format!("rshare-{}", random_hex(6));
+                        match ctx.arbiter.execute(OperationRequest {
+                            request_id: req_id.clone(),
+                            target_env_id: Some((*env_id).to_string()),
+                            actor_id: format!("remote-admin:{dev_id}"),
+                            kind: OperationKind::ToggleLanShare {
+                                enabled: parsed.enabled,
+                            },
+                        }) {
+                            Ok(o) => {
+                                ctx.persist(&req_id);
+                                json_ok(o)
+                            }
+                            Err(e) => json_err(409, "Conflict", e),
+                        }
+                    }
+                    Err(e) => json_err(403, "Forbidden", e),
+                }
+            }
+            ("GET", ["lan", "v1", "admin", "faults"]) => {
+                let tok = req
+                    .headers
+                    .get("x-tavern-session")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let auth = ctx
+                    .pairing
+                    .lock()
+                    .unwrap()
+                    .authorize(tok, RemoteAction::ViewAdminLogs, None, true, now_unix())
+                    .map(|_| ());
+                match auth {
+                    Ok(()) => json_ok(serde_json::json!({
+                        "faults": *ctx.faults.lock().unwrap(),
+                        "takeover": *ctx.takeover.lock().unwrap(),
+                    })),
+                    Err(e) => json_err(403, "Forbidden", e),
+                }
+            }
+            ("POST", ["lan", "v1", "admin", "shutdown"]) => {
+                let tok = req
+                    .headers
+                    .get("x-tavern-session")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let auth = ctx
+                    .pairing
+                    .lock()
+                    .unwrap()
+                    .authorize(tok, RemoteAction::GlobalExit, None, true, now_unix())
+                    .map(|_| ());
+                match auth {
+                    Ok(()) => {
+                        let parsed: ShutdownReq =
+                            serde_json::from_str(req.body.trim_start_matches('\u{feff}'))
+                                .unwrap_or(ShutdownReq {
+                                    request_id: None,
+                                    timeout_secs: None,
+                                    confirmed: None,
+                                });
+                        if parsed.confirmed != Some(true) {
+                            json_err(
+                                400,
+                                "Bad Request",
+                                CoreError::new(
+                                    ErrorCode::PermissionDenied,
+                                    "整体退出属于高影响管理操作，须在发起端明确确认一次（confirmed=true）",
+                                ),
+                            )
+                        } else {
+                            handle_shutdown(ctx, req.body.trim_start_matches('\u{feff}'))
+                        }
+                    }
+                    Err(e) => json_err(403, "Forbidden", e),
+                }
+            }
+            _ => json_err(
+                404,
+                "Not Found",
+                CoreError::new(
+                    ErrorCode::EnvironmentNotFound,
+                    format!("未知局域网接口: {}", req.path),
+                ),
+            ),
+        };
+        write_http_response(stream, &resp);
     }
 
     pub fn run() -> ExitCode {
@@ -981,6 +1687,8 @@ mod app {
         let mut node_exe: Option<PathBuf> = None;
         let mut bind_port: u16 = 0;
         let mut host_id = format!("host-{}", random_hex(4));
+        let mut host_name = env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows-PC".to_string());
+        let mut lan_bind: Option<String> = None;
 
         let mut i = 1;
         while i < args.len() {
@@ -999,6 +1707,14 @@ mod app {
                 }
                 "--host-id" if i + 1 < args.len() => {
                     host_id = args[i + 1].clone();
+                    i += 2;
+                }
+                "--host-name" if i + 1 < args.len() => {
+                    host_name = args[i + 1].clone();
+                    i += 2;
+                }
+                "--lan-bind" if i + 1 < args.len() => {
+                    lan_bind = Some(args[i + 1].clone());
                     i += 2;
                 }
                 _ => i += 1,
@@ -1099,14 +1815,29 @@ mod app {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
+        let pairing_path = profile_dir.join("pairing.json");
+        let pairing_mgr: PairingManager = fs::read_to_string(&pairing_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| {
+                let mgr = PairingManager::new(HostIdentity::generate(&host_name));
+                if let Ok(j) = serde_json::to_string_pretty(&mgr) {
+                    let _ = fs::write(&pairing_path, j);
+                }
+                mgr
+            });
+
         let ctx = Arc::new(DaemonCtx {
             node_exe,
             self_exe,
             endpoint_path: endpoint_path.clone(),
             faults_path,
+            pairing_path,
             token,
             arbiter: OperationArbiter::new(doc),
             store,
+            pairing: Mutex::new(pairing_mgr),
+            lan_addr: Mutex::new(None),
             children: Mutex::new(HashMap::new()),
             faults: Mutex::new(existing_faults),
             takeover: Mutex::new(TakeoverReport {
@@ -1116,6 +1847,12 @@ mod app {
             }),
             exit_requested: AtomicBool::new(false),
         });
+
+        if let Some(bind) = lan_bind {
+            if let Err(e) = ensure_lan_listener(&ctx, &bind) {
+                eprintln!("Warning: LAN listener failed to bind: {e}");
+            }
+        }
 
         // S12: Reconcile Unknown environments individually on manual daemon recovery.
         // Never trust PID or port alone: verify PID alive + creation_time + exe_path + listener owner + HTTP.
