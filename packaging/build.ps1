@@ -75,11 +75,12 @@ try {
     New-Item -ItemType Directory -Force -Path $winOut | Out-Null
     Copy-Item -Force (Join-Path $targetDir "x86_64-pc-windows-msvc\release\tavern_core.dll") (Join-Path $winOut "tavern_core.dll")
     Copy-Item -Force (Join-Path $targetDir "x86_64-pc-windows-msvc\release\tavern-cli.exe") (Join-Path $winOut "tavern-cli.exe")
+    Copy-Item -Force (Join-Path $targetDir "x86_64-pc-windows-msvc\release\tavern-daemon.exe") (Join-Path $winOut "tavern-daemon.exe")
 
     Write-Output "=== [4/5] Build Android ARM64 (libtavern_core.so + tavern-cli, API 29+, 16KB aligned) ==="
     $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $ndkClang
     $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = "$remapFlags -C link-arg=-Wl,-z,max-page-size=16384"
-    & $cargo build --release --target aarch64-linux-android --workspace
+    & $cargo build --release --target aarch64-linux-android -p tavern-core -p tavern-cli
     if ($LASTEXITCODE -ne 0) { throw "Android ARM64 build failed" }
 
     $andOut = Join-Path $OutDir "android-arm64"
@@ -147,6 +148,7 @@ try {
     $artifacts = @(
         (Join-Path $winOut "tavern_core.dll"),
         (Join-Path $winOut "tavern-cli.exe"),
+        (Join-Path $winOut "tavern-daemon.exe"),
         (Join-Path $andOut "libtavern_core.so"),
         (Join-Path $andOut "tavern-cli"),
         (Join-Path $andOut "tavern-launcher-dev-arm64-unsigned.apk")

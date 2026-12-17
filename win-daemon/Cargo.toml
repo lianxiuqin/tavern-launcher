@@ -1,0 +1,29 @@
+[package]
+name = "tavern-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Independent Windows background management daemon for Tavern Launcher (S05)"
+
+[[bin]]
+name = "tavern-daemon"
+path = "src/main.rs"
+
+[dependencies]
+tavern-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+rand_core.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
+] }

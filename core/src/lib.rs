@@ -524,6 +524,7 @@ mod tests {
                         working_dir: env_a.program_root.clone(),
                         listening_addr: "127.0.0.1:28301".into(),
                         started_at_utc: "2026-12-17T08:00:00Z".into(),
+                        process_creation_id: Some(123456789),
                     },
                 },
             })
@@ -629,6 +630,7 @@ mod tests {
             working_dir: env_run.program_root.clone(),
             listening_addr: "127.0.0.1:28401".into(),
             started_at_utc: "2026-12-17T08:00:00Z".into(),
+            process_creation_id: Some(987654321),
         });
         let env_stop = make_env("env-stop", "已停止实例", &dir, 28402);
         doc.environments.insert(env_run.env_id.clone(), env_run);

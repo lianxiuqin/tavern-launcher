@@ -1,0 +1,1109 @@
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("tavern-daemon is Windows-only");
+    std::process::exit(1);
+}
+
+#[cfg(windows)]
+mod ipc;
+#[cfg(windows)]
+mod win_proc;
+
+#[cfg(windows)]
+mod app {
+    use std::collections::HashMap;
+    use std::env;
+    use std::fs;
+    use std::net::TcpListener;
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, ExitCode};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use rand_core::{OsRng, RngCore};
+    use serde::{Deserialize, Serialize};
+    use sha2::{Digest, Sha256};
+
+    use tavern_core::error::{ApiResponse, CoreError, ErrorCode};
+    use tavern_core::manifest::SUPPORTED_ST_VERSION;
+    use tavern_core::state::{
+        EnvLifecycleState, EnvironmentRecord, FailureRecord, OperationArbiter, OperationKind,
+        OperationOutcome, OperationRequest, RuntimeEvidence, StateDocument, StateStore,
+    };
+
+    use crate::ipc::{
+        constant_time_eq, read_http_request, write_http_response, HttpRequest, HttpResponse,
+    };
+    use crate::win_proc::{
+        inspect_process, is_loopback_port_free, probe_http_get, send_ctrl_c_helper,
+        spawn_hidden_console_node, tcp_listener_owner_pid, verified_force_kill, ForceKillResult,
+        SingleInstanceGuard,
+    };
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    #[derive(Debug, Clone)]
+    struct ManagedChild {
+        pid: u32,
+        creation_time_100ns: u64,
+        exe_path: String,
+        port: u16,
+    }
+
+    #[derive(Debug, Serialize, Deserialize)]
+    struct DaemonEndpoint {
+        pid: u32,
+        addr: String,
+        token: String,
+        host_id: String,
+        profile_dir: String,
+        started_at_unix: u64,
+    }
+
+    struct DaemonCtx {
+        node_exe: PathBuf,
+        self_exe: PathBuf,
+        endpoint_path: PathBuf,
+        token: String,
+        arbiter: OperationArbiter,
+        store: StateStore,
+        children: Mutex<HashMap<String, ManagedChild>>,
+        exit_requested: AtomicBool,
+    }
+
+    impl DaemonCtx {
+        fn persist(&self, req_id: &str) {
+            let snap = self.arbiter.snapshot();
+            let _ = self.store.save_atomic(&snap, req_id);
+        }
+
+        fn send_graceful_ctrl_c(&self, pid: u32) -> Result<(), String> {
+            let status = Command::new(&self.self_exe)
+                .arg("--send-ctrl-c")
+                .arg(pid.to_string())
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| format!("无法启动 Ctrl+C 助手: {e}"))?;
+            if !status.success() {
+                return Err(format!("Ctrl+C 助手退出码: {:?}", status.code()));
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct CreateEnvReq {
+        env_id: String,
+        display_name: String,
+        program_root: String,
+        data_root: String,
+        fixed_port: u16,
+        #[serde(default)]
+        build_number: Option<u32>,
+    }
+
+    #[derive(Deserialize)]
+    struct StartEnvReq {
+        #[serde(default)]
+        request_id: Option<String>,
+        #[serde(default)]
+        actor_id: Option<String>,
+        #[serde(default)]
+        config_path: Option<String>,
+        #[serde(default)]
+        startup_timeout_secs: Option<u64>,
+    }
+
+    #[derive(Deserialize)]
+    struct StopEnvReq {
+        #[serde(default)]
+        request_id: Option<String>,
+        #[serde(default)]
+        actor_id: Option<String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    }
+
+    #[derive(Deserialize)]
+    struct ForceKillReq {
+        #[serde(default)]
+        request_id: Option<String>,
+        #[serde(default)]
+        override_pid: Option<u32>,
+    }
+
+    #[derive(Deserialize)]
+    struct RenameReq {
+        display_name: String,
+        #[serde(default)]
+        request_id: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct ChangePortReq {
+        fixed_port: u16,
+        #[serde(default)]
+        request_id: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct ToggleShareReq {
+        enabled: bool,
+        #[serde(default)]
+        request_id: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct ShutdownReq {
+        #[serde(default)]
+        request_id: Option<String>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    }
+
+    fn now_unix() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    fn random_hex(bytes_len: usize) -> String {
+        let mut buf = vec![0u8; bytes_len];
+        OsRng.fill_bytes(&mut buf);
+        hex::encode(buf)
+    }
+
+    fn json_ok<T: Serialize>(data: T) -> HttpResponse {
+        HttpResponse::json(
+            200,
+            "OK",
+            serde_json::to_string(&ApiResponse::success(data)).unwrap(),
+        )
+    }
+
+    fn json_err(status: u16, reason: &'static str, err: CoreError) -> HttpResponse {
+        HttpResponse::json(
+            status,
+            reason,
+            serde_json::to_string(&ApiResponse::<()>::failure(err)).unwrap(),
+        )
+    }
+
+    fn handle_start(ctx: &Arc<DaemonCtx>, env_id: &str, body: &str) -> HttpResponse {
+        let req_data: StartEnvReq = serde_json::from_str(body).unwrap_or(StartEnvReq {
+            request_id: None,
+            actor_id: None,
+            config_path: None,
+            startup_timeout_secs: None,
+        });
+        let req_id = req_data
+            .request_id
+            .unwrap_or_else(|| format!("start-{}", random_hex(6)));
+        let actor_id = req_data.actor_id.unwrap_or_else(|| "desktop".to_string());
+
+        let snap = ctx.arbiter.snapshot();
+        let Some(env_rec) = snap.environments.get(env_id).cloned() else {
+            return json_err(
+                404,
+                "Not Found",
+                CoreError::new(
+                    ErrorCode::EnvironmentNotFound,
+                    format!("找不到环境: {env_id}"),
+                ),
+            );
+        };
+
+        // Precheck external port occupancy ONLY when stopped
+        let port_occupied = if env_rec.state == EnvLifecycleState::Stopped {
+            !is_loopback_port_free(env_rec.fixed_port)
+                || tcp_listener_owner_pid(env_rec.fixed_port).is_some()
+        } else {
+            false
+        };
+
+        let outcome = match ctx.arbiter.execute(OperationRequest {
+            request_id: req_id.clone(),
+            target_env_id: Some(env_id.to_string()),
+            actor_id,
+            kind: OperationKind::Start {
+                port_externally_occupied: port_occupied,
+            },
+        }) {
+            Ok(o) => o,
+            Err(e) => {
+                ctx.persist(&req_id);
+                return json_err(409, "Conflict", e);
+            }
+        };
+
+        if let OperationOutcome::Reused { current_state, .. } = outcome {
+            let pid = ctx.children.lock().unwrap().get(env_id).map(|c| c.pid);
+            return json_ok(serde_json::json!({
+                "outcome": "reused",
+                "env_id": env_id,
+                "state": current_state,
+                "pid": pid,
+                "origin": format!("http://{}:{}", env_rec.local_hostname, env_rec.fixed_port),
+            }));
+        }
+
+        ctx.persist(&req_id);
+
+        // Prepare paths
+        let stock_dir = PathBuf::from(&env_rec.program_root).join("stock");
+        let work_dir = if stock_dir.join("server.js").is_file() {
+            stock_dir
+        } else {
+            PathBuf::from(&env_rec.program_root)
+        };
+        let data_dir = PathBuf::from(&env_rec.data_root);
+        let _ = fs::create_dir_all(&data_dir);
+
+        let config_path = req_data
+            .config_path
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(&env_rec.program_root).join("config.yaml"));
+        if !config_path.is_file() {
+            let default_cfg = work_dir.join("default/config.yaml");
+            if let Ok(raw) = fs::read_to_string(&default_cfg) {
+                let sanitized = raw
+                    .replace("autoUpdate: true", "autoUpdate: false")
+                    .replace("autoDownload: true", "autoDownload: false")
+                    .replace(
+                        "enableServerPluginsAutoUpdate: true",
+                        "enableServerPluginsAutoUpdate: false",
+                    );
+                let _ = fs::write(&config_path, sanitized);
+            }
+        }
+
+        let log_path = PathBuf::from(&env_rec.program_root).join("server.log");
+        let argv = vec![
+            "server.js".to_string(),
+            "--listen=false".to_string(),
+            "--browserLaunchEnabled=false".to_string(),
+            "--configPath".to_string(),
+            config_path.to_string_lossy().into_owned(),
+            "--dataRoot".to_string(),
+            data_dir.to_string_lossy().into_owned(),
+            "--port".to_string(),
+            env_rec.fixed_port.to_string(),
+        ];
+
+        let spawned = match spawn_hidden_console_node(&ctx.node_exe, &work_dir, &argv, &log_path) {
+            Ok(s) => s,
+            Err(msg) => {
+                let fail = FailureRecord {
+                    stage: "spawning_node".to_string(),
+                    code: ErrorCode::IoError,
+                    message: msg.clone(),
+                    retryable_actions: vec!["retry_start".to_string()],
+                };
+                let _ = ctx.arbiter.execute(OperationRequest {
+                    request_id: format!("{req_id}-fail"),
+                    target_env_id: Some(env_id.to_string()),
+                    actor_id: "daemon".to_string(),
+                    kind: OperationKind::MarkFailed { failure: fail },
+                });
+                ctx.persist(&req_id);
+                return json_err(
+                    500,
+                    "Internal Server Error",
+                    CoreError::new(ErrorCode::IoError, msg),
+                );
+            }
+        };
+
+        let pid = spawned.pid;
+        let creation_time = spawned.creation_time_100ns;
+        let exe_path = spawned.exe_path.clone();
+
+        ctx.children.lock().unwrap().insert(
+            env_id.to_string(),
+            ManagedChild {
+                pid,
+                creation_time_100ns: creation_time,
+                exe_path: exe_path.clone(),
+                port: env_rec.fixed_port,
+            },
+        );
+
+        let _ = ctx.arbiter.execute(OperationRequest {
+            request_id: format!("{req_id}-stage1"),
+            target_env_id: Some(env_id.to_string()),
+            actor_id: "daemon".to_string(),
+            kind: OperationKind::UpdateStage {
+                stage: "compiling_or_starting".to_string(),
+            },
+        });
+
+        let timeout = Duration::from_secs(req_data.startup_timeout_secs.unwrap_or(150));
+        let begin = Instant::now();
+        let mut http_ready = false;
+        let mut page_verified = false;
+        let mut last_err = String::new();
+
+        while begin.elapsed() < timeout {
+            // Check process still alive
+            match inspect_process(pid) {
+                Some(info) if info.alive => {}
+                other => {
+                    last_err = format!(
+                        "Node 进程提前退出 (pid={pid}, exit={:?})",
+                        other.and_then(|i| i.exit_code)
+                    );
+                    break;
+                }
+            }
+
+            if tcp_listener_owner_pid(env_rec.fixed_port) == Some(pid) {
+                if !http_ready {
+                    if let Ok((status, ver_body)) = probe_http_get(
+                        env_rec.fixed_port,
+                        &env_rec.local_hostname,
+                        "/version",
+                        Duration::from_secs(2),
+                    ) {
+                        if status == 200 && ver_body.contains(SUPPORTED_ST_VERSION) {
+                            http_ready = true;
+                            let _ = ctx.arbiter.execute(OperationRequest {
+                                request_id: format!("{req_id}-stage2"),
+                                target_env_id: Some(env_id.to_string()),
+                                actor_id: "daemon".to_string(),
+                                kind: OperationKind::UpdateStage {
+                                    stage: "http_ready".to_string(),
+                                },
+                            });
+                        } else if status == 401 || status == 403 {
+                            // User-accounts mode protects /version behind requireLoginMiddleware;
+                            // verify ST's /login?noauto=1 page directly (noauto prevents single-user 302).
+                            if let Ok((200, login_body)) = probe_http_get(
+                                env_rec.fixed_port,
+                                &env_rec.local_hostname,
+                                "/login?noauto=1",
+                                Duration::from_secs(3),
+                            ) {
+                                if login_body.contains("SillyTavern")
+                                    && (login_body.contains("login")
+                                        || login_body.contains("Login"))
+                                {
+                                    http_ready = true;
+                                    page_verified = true;
+                                    let _ = ctx.arbiter.execute(OperationRequest {
+                                        request_id: format!("{req_id}-stage2"),
+                                        target_env_id: Some(env_id.to_string()),
+                                        actor_id: "daemon".to_string(),
+                                        kind: OperationKind::UpdateStage {
+                                            stage: "http_ready_login_page".to_string(),
+                                        },
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if http_ready && !page_verified {
+                    if let Ok((status, home_body)) = probe_http_get(
+                        env_rec.fixed_port,
+                        &env_rec.local_hostname,
+                        "/",
+                        Duration::from_secs(3),
+                    ) {
+                        if (status == 200 || status == 302)
+                            && (home_body.contains("SillyTavern")
+                                || home_body.contains("login")
+                                || home_body.contains("send_textarea"))
+                        {
+                            page_verified = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+
+        if !page_verified {
+            // Clean up half-started process if still alive
+            let _ = verified_force_kill(pid, creation_time, &exe_path);
+            ctx.children.lock().unwrap().remove(env_id);
+            let msg = if last_err.is_empty() {
+                format!(
+                    "启动超时 ({}s)，未通过进程归属与页面就绪校验",
+                    timeout.as_secs()
+                )
+            } else {
+                last_err
+            };
+            let fail = FailureRecord {
+                stage: if http_ready {
+                    "verifying_page".to_string()
+                } else {
+                    "compiling_or_starting".to_string()
+                },
+                code: ErrorCode::IoError,
+                message: msg.clone(),
+                retryable_actions: vec!["retry_start".to_string(), "view_log".to_string()],
+            };
+            let _ = ctx.arbiter.execute(OperationRequest {
+                request_id: format!("{req_id}-timeout"),
+                target_env_id: Some(env_id.to_string()),
+                actor_id: "daemon".to_string(),
+                kind: OperationKind::MarkFailed { failure: fail },
+            });
+            ctx.persist(&req_id);
+            return json_err(
+                500,
+                "Internal Server Error",
+                CoreError::new(ErrorCode::IoError, msg),
+            );
+        }
+
+        let elapsed_ms = begin.elapsed().as_millis() as u64;
+        let evidence = RuntimeEvidence {
+            pid,
+            executable_path: exe_path,
+            working_dir: work_dir.to_string_lossy().into_owned(),
+            listening_addr: format!("127.0.0.1:{}", env_rec.fixed_port),
+            started_at_utc: now_unix().to_string(),
+            process_creation_id: Some(creation_time),
+        };
+        let _ = ctx.arbiter.execute(OperationRequest {
+            request_id: format!("{req_id}-running"),
+            target_env_id: Some(env_id.to_string()),
+            actor_id: "daemon".to_string(),
+            kind: OperationKind::MarkRunning { evidence },
+        });
+        ctx.persist(&req_id);
+
+        json_ok(serde_json::json!({
+            "outcome": "accepted",
+            "env_id": env_id,
+            "pid": pid,
+            "port": env_rec.fixed_port,
+            "local_hostname": env_rec.local_hostname,
+            "origin": format!("http://{}:{}", env_rec.local_hostname, env_rec.fixed_port),
+            "ready_ms": elapsed_ms,
+        }))
+    }
+
+    fn stop_single_env(
+        ctx: &Arc<DaemonCtx>,
+        env_id: &str,
+        req_id: &str,
+        actor_id: &str,
+        timeout_secs: u64,
+    ) -> Result<serde_json::Value, CoreError> {
+        let _ = ctx.arbiter.execute(OperationRequest {
+            request_id: req_id.to_string(),
+            target_env_id: Some(env_id.to_string()),
+            actor_id: actor_id.to_string(),
+            kind: OperationKind::Stop,
+        })?;
+        ctx.persist(req_id);
+
+        let child = ctx.children.lock().unwrap().get(env_id).cloned();
+        let Some(c) = child else {
+            let _ = ctx.arbiter.execute(OperationRequest {
+                request_id: format!("{req_id}-done"),
+                target_env_id: Some(env_id.to_string()),
+                actor_id: "daemon".to_string(),
+                kind: OperationKind::MarkStopped,
+            });
+            ctx.persist(req_id);
+            return Ok(
+                serde_json::json!({ "env_id": env_id, "stopped": true, "timed_out": false }),
+            );
+        };
+
+        // Check if already exited before sending Ctrl+C
+        if let Some(info) = inspect_process(c.pid) {
+            if info.alive && info.creation_time_100ns == c.creation_time_100ns {
+                let _ = ctx.send_graceful_ctrl_c(c.pid);
+            }
+        }
+
+        let begin = Instant::now();
+        let timeout = Duration::from_secs(timeout_secs);
+        let mut exited = false;
+        let mut exit_code = None;
+        while begin.elapsed() <= timeout {
+            match inspect_process(c.pid) {
+                Some(info) if info.alive && info.creation_time_100ns == c.creation_time_100ns => {
+                    thread::sleep(Duration::from_millis(150));
+                }
+                other => {
+                    exit_code = other.and_then(|i| i.exit_code);
+                    if tcp_listener_owner_pid(c.port).is_none() {
+                        exited = true;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(150));
+                }
+            }
+        }
+
+        if exited {
+            ctx.children.lock().unwrap().remove(env_id);
+            let _ = ctx.arbiter.execute(OperationRequest {
+                request_id: format!("{req_id}-done"),
+                target_env_id: Some(env_id.to_string()),
+                actor_id: "daemon".to_string(),
+                kind: OperationKind::MarkStopped,
+            });
+            ctx.persist(req_id);
+            Ok(serde_json::json!({
+                "env_id": env_id,
+                "pid": c.pid,
+                "stopped": true,
+                "timed_out": false,
+                "exit_code": exit_code,
+                "port_released": tcp_listener_owner_pid(c.port).is_none(),
+                "waited_ms": begin.elapsed().as_millis() as u64,
+            }))
+        } else {
+            // Timeout does NOT auto-force-kill! Mark waiting so user decides.
+            let _ = ctx.arbiter.execute(OperationRequest {
+                request_id: format!("{req_id}-wait"),
+                target_env_id: Some(env_id.to_string()),
+                actor_id: "daemon".to_string(),
+                kind: OperationKind::UpdateStage {
+                    stage: "stop_timeout_waiting".to_string(),
+                },
+            });
+            ctx.persist(req_id);
+            Ok(serde_json::json!({
+                "env_id": env_id,
+                "pid": c.pid,
+                "stopped": false,
+                "timed_out": true,
+                "waited_ms": begin.elapsed().as_millis() as u64,
+                "message": "停服超时，默认继续等待；可由用户手动确认强制结束剩余受管环境",
+            }))
+        }
+    }
+
+    fn handle_force_kill(ctx: &Arc<DaemonCtx>, env_id: &str, body: &str) -> HttpResponse {
+        let req_data: ForceKillReq = serde_json::from_str(body).unwrap_or(ForceKillReq {
+            request_id: None,
+            override_pid: None,
+        });
+        let req_id = req_data
+            .request_id
+            .unwrap_or_else(|| format!("kill-{}", random_hex(6)));
+
+        let child = ctx.children.lock().unwrap().get(env_id).cloned();
+        let Some(c) = child else {
+            return json_ok(serde_json::json!({
+                "env_id": env_id,
+                "result": "already_exited",
+                "killed": false,
+            }));
+        };
+        let target_pid = req_data.override_pid.unwrap_or(c.pid);
+
+        match verified_force_kill(target_pid, c.creation_time_100ns, &c.exe_path) {
+            Ok(ForceKillResult::Killed) => {
+                ctx.children.lock().unwrap().remove(env_id);
+                let _ = ctx.arbiter.execute(OperationRequest {
+                    request_id: format!("{req_id}-killed"),
+                    target_env_id: Some(env_id.to_string()),
+                    actor_id: "desktop".to_string(),
+                    kind: OperationKind::MarkStopped,
+                });
+                ctx.persist(&req_id);
+                json_ok(serde_json::json!({
+                    "env_id": env_id,
+                    "pid": target_pid,
+                    "result": "killed",
+                    "killed": true,
+                }))
+            }
+            Ok(ForceKillResult::AlreadyExited) => {
+                ctx.children.lock().unwrap().remove(env_id);
+                let _ = ctx.arbiter.execute(OperationRequest {
+                    request_id: format!("{req_id}-exited"),
+                    target_env_id: Some(env_id.to_string()),
+                    actor_id: "desktop".to_string(),
+                    kind: OperationKind::MarkStopped,
+                });
+                ctx.persist(&req_id);
+                json_ok(serde_json::json!({
+                    "env_id": env_id,
+                    "pid": target_pid,
+                    "result": "already_exited",
+                    "killed": false,
+                }))
+            }
+            Ok(ForceKillResult::OwnershipMismatch(reason)) => json_err(
+                409,
+                "Conflict",
+                CoreError::new(ErrorCode::ConflictOperation, reason),
+            ),
+            Err(e) => json_err(
+                500,
+                "Internal Server Error",
+                CoreError::new(ErrorCode::IoError, e),
+            ),
+        }
+    }
+
+    fn handle_shutdown(ctx: &Arc<DaemonCtx>, body: &str) -> HttpResponse {
+        let req_data: ShutdownReq = serde_json::from_str(body).unwrap_or(ShutdownReq {
+            request_id: None,
+            timeout_secs: None,
+        });
+        let req_id = req_data
+            .request_id
+            .unwrap_or_else(|| format!("exit-{}", random_hex(6)));
+        let timeout_secs = req_data.timeout_secs.unwrap_or(30);
+
+        let _ = ctx.arbiter.execute(OperationRequest {
+            request_id: req_id.clone(),
+            target_env_id: None,
+            actor_id: "desktop".to_string(),
+            kind: OperationKind::BeginGlobalExit,
+        });
+
+        let active_ids: Vec<String> = ctx.children.lock().unwrap().keys().cloned().collect();
+        let mut results = Vec::new();
+        let mut remaining = Vec::new();
+        for id in active_ids {
+            match stop_single_env(ctx, &id, &format!("{req_id}-{id}"), "desktop", timeout_secs) {
+                Ok(v) => {
+                    if v.get("timed_out").and_then(|b| b.as_bool()) == Some(true) {
+                        remaining.push(id);
+                    }
+                    results.push(v);
+                }
+                Err(e) => {
+                    results.push(serde_json::json!({ "env_id": id, "error": e.message }));
+                }
+            }
+        }
+
+        if remaining.is_empty() {
+            ctx.persist(&req_id);
+            ctx.exit_requested.store(true, Ordering::SeqCst);
+            json_ok(serde_json::json!({
+                "exiting": true,
+                "timed_out": false,
+                "stopped_instances": results,
+            }))
+        } else {
+            json_ok(serde_json::json!({
+                "exiting": false,
+                "timed_out": true,
+                "remaining": remaining,
+                "results": results,
+            }))
+        }
+    }
+
+    fn dispatch(ctx: &Arc<DaemonCtx>, req: HttpRequest) -> HttpResponse {
+        // Block any cross-origin browser request (ST pages / extensions cannot invoke daemon API)
+        if req.headers.contains_key("origin") {
+            return json_err(
+                403,
+                "Forbidden",
+                CoreError::new(
+                    ErrorCode::ConflictOperation,
+                    "拒绝来自网页或扩展的跨源管理请求",
+                ),
+            );
+        }
+
+        let supplied = req
+            .headers
+            .get("x-tavern-control-token")
+            .map(String::as_str)
+            .unwrap_or("");
+        if !constant_time_eq(supplied, &ctx.token) {
+            return json_err(
+                401,
+                "Unauthorized",
+                CoreError::new(ErrorCode::SignatureInvalid, "缺少或无效的后台控制令牌"),
+            );
+        }
+
+        let segs: Vec<&str> = req
+            .path
+            .trim_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        match (req.method.as_str(), segs.as_slice()) {
+            ("GET", ["api", "v1", "health"]) => json_ok(serde_json::json!({
+                "pid": std::process::id(),
+                "core_version": env!("CARGO_PKG_VERSION"),
+                "active_children": ctx.children.lock().unwrap().len(),
+            })),
+            ("GET", ["api", "v1", "environments"]) => json_ok(ctx.arbiter.snapshot()),
+            ("POST", ["api", "v1", "environments"]) => {
+                let parsed: CreateEnvReq =
+                    match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return json_err(
+                                400,
+                                "Bad Request",
+                                CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                            )
+                        }
+                    };
+                let rec = EnvironmentRecord {
+                    env_id: parsed.env_id.clone(),
+                    display_name: parsed.display_name,
+                    app_id: "sillytavern".to_string(),
+                    st_version: SUPPORTED_ST_VERSION.to_string(),
+                    build_number: parsed.build_number.unwrap_or(1),
+                    program_root: parsed.program_root,
+                    data_root: parsed.data_root,
+                    fixed_port: parsed.fixed_port,
+                    local_hostname: format!("st-{}.localhost", parsed.env_id),
+                    lan_shared: false,
+                    current_slot: Some("slot-1".to_string()),
+                    previous_slot: None,
+                    state: EnvLifecycleState::Stopped,
+                    task_stage: None,
+                    last_reliable_state: EnvLifecycleState::Stopped,
+                    last_failure: None,
+                    runtime_evidence: None,
+                };
+                match ctx.arbiter.create_environment(rec) {
+                    Ok(created) => {
+                        ctx.persist(&format!("create-{}", created.env_id));
+                        json_ok(created)
+                    }
+                    Err(e) => json_err(409, "Conflict", e),
+                }
+            }
+            ("POST", ["api", "v1", "environments", env_id, "start"]) => {
+                handle_start(ctx, env_id, req.body.trim_start_matches('\u{feff}'))
+            }
+            ("POST", ["api", "v1", "environments", env_id, "stop"]) => {
+                let parsed: StopEnvReq = serde_json::from_str(
+                    req.body.trim_start_matches('\u{feff}'),
+                )
+                .unwrap_or(StopEnvReq {
+                    request_id: None,
+                    actor_id: None,
+                    timeout_secs: None,
+                });
+                let req_id = parsed
+                    .request_id
+                    .unwrap_or_else(|| format!("stop-{}", random_hex(6)));
+                let actor = parsed.actor_id.unwrap_or_else(|| "desktop".to_string());
+                match stop_single_env(
+                    ctx,
+                    env_id,
+                    &req_id,
+                    &actor,
+                    parsed.timeout_secs.unwrap_or(30),
+                ) {
+                    Ok(val) => json_ok(val),
+                    Err(e) => json_err(409, "Conflict", e),
+                }
+            }
+            ("POST", ["api", "v1", "environments", env_id, "force-kill"]) => {
+                handle_force_kill(ctx, env_id, req.body.trim_start_matches('\u{feff}'))
+            }
+            ("POST", ["api", "v1", "environments", env_id, "rename"]) => {
+                let parsed: RenameReq =
+                    match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return json_err(
+                                400,
+                                "Bad Request",
+                                CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                            )
+                        }
+                    };
+                let req_id = parsed
+                    .request_id
+                    .unwrap_or_else(|| format!("ren-{}", random_hex(6)));
+                match ctx.arbiter.execute(OperationRequest {
+                    request_id: req_id.clone(),
+                    target_env_id: Some((*env_id).to_string()),
+                    actor_id: "desktop".to_string(),
+                    kind: OperationKind::Rename {
+                        new_name: parsed.display_name,
+                    },
+                }) {
+                    Ok(o) => {
+                        ctx.persist(&req_id);
+                        json_ok(o)
+                    }
+                    Err(e) => json_err(409, "Conflict", e),
+                }
+            }
+            ("POST", ["api", "v1", "environments", env_id, "change-port"]) => {
+                let parsed: ChangePortReq =
+                    match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return json_err(
+                                400,
+                                "Bad Request",
+                                CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                            )
+                        }
+                    };
+                let req_id = parsed
+                    .request_id
+                    .unwrap_or_else(|| format!("port-{}", random_hex(6)));
+                let occupied = !is_loopback_port_free(parsed.fixed_port);
+                match ctx.arbiter.execute(OperationRequest {
+                    request_id: req_id.clone(),
+                    target_env_id: Some((*env_id).to_string()),
+                    actor_id: "desktop".to_string(),
+                    kind: OperationKind::ChangePort {
+                        new_port: parsed.fixed_port,
+                        port_externally_occupied: occupied,
+                    },
+                }) {
+                    Ok(o) => {
+                        ctx.persist(&req_id);
+                        json_ok(o)
+                    }
+                    Err(e) => json_err(409, "Conflict", e),
+                }
+            }
+            ("POST", ["api", "v1", "environments", env_id, "toggle-lan-share"]) => {
+                let parsed: ToggleShareReq =
+                    match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return json_err(
+                                400,
+                                "Bad Request",
+                                CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                            )
+                        }
+                    };
+                let req_id = parsed
+                    .request_id
+                    .unwrap_or_else(|| format!("share-{}", random_hex(6)));
+                match ctx.arbiter.execute(OperationRequest {
+                    request_id: req_id.clone(),
+                    target_env_id: Some((*env_id).to_string()),
+                    actor_id: "desktop".to_string(),
+                    kind: OperationKind::ToggleLanShare {
+                        enabled: parsed.enabled,
+                    },
+                }) {
+                    Ok(o) => {
+                        ctx.persist(&req_id);
+                        json_ok(o)
+                    }
+                    Err(e) => json_err(409, "Conflict", e),
+                }
+            }
+            ("POST", ["api", "v1", "shutdown"]) => {
+                handle_shutdown(ctx, req.body.trim_start_matches('\u{feff}'))
+            }
+            _ => json_err(
+                404,
+                "Not Found",
+                CoreError::new(
+                    ErrorCode::EnvironmentNotFound,
+                    format!("未知接口: {}", req.path),
+                ),
+            ),
+        }
+    }
+
+    pub fn run() -> ExitCode {
+        let args: Vec<String> = env::args().collect();
+
+        // Internal helper mode: send Ctrl+C to a specific hidden-console child PID
+        if args.len() == 3 && args[1] == "--send-ctrl-c" {
+            let pid: u32 = match args[2].parse() {
+                Ok(p) => p,
+                Err(_) => return ExitCode::from(2),
+            };
+            return match send_ctrl_c_helper(pid) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+
+        let mut profile_dir: Option<PathBuf> = None;
+        let mut node_exe: Option<PathBuf> = None;
+        let mut bind_port: u16 = 0;
+        let mut host_id = format!("host-{}", random_hex(4));
+
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--profile-dir" if i + 1 < args.len() => {
+                    profile_dir = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                }
+                "--node-exe" if i + 1 < args.len() => {
+                    node_exe = Some(PathBuf::from(&args[i + 1]));
+                    i += 2;
+                }
+                "--port" if i + 1 < args.len() => {
+                    bind_port = args[i + 1].parse().unwrap_or(0);
+                    i += 2;
+                }
+                "--host-id" if i + 1 < args.len() => {
+                    host_id = args[i + 1].clone();
+                    i += 2;
+                }
+                _ => i += 1,
+            }
+        }
+
+        let Some(profile_dir) = profile_dir else {
+            eprintln!("Usage: tavern-daemon --profile-dir <dir> --node-exe <path> [--port <port>] [--host-id <id>]");
+            return ExitCode::from(2);
+        };
+        let Some(node_exe) = node_exe else {
+            eprintln!("Missing --node-exe <path>");
+            return ExitCode::from(2);
+        };
+        if let Err(e) = fs::create_dir_all(&profile_dir) {
+            eprintln!("Failed to create profile dir: {e}");
+            return ExitCode::from(1);
+        }
+
+        // Enforce single daemon per profile directory via Win32 named mutex
+        let mut h = Sha256::new();
+        h.update(
+            fs::canonicalize(&profile_dir)
+                .unwrap_or_else(|_| profile_dir.clone())
+                .to_string_lossy()
+                .to_lowercase()
+                .as_bytes(),
+        );
+        let mutex_name = format!(
+            "Local\\TavernLauncherDaemon_{}",
+            &hex::encode(h.finalize())[..16]
+        );
+        let _guard = match SingleInstanceGuard::acquire(&mutex_name) {
+            Ok(Some(g)) => g,
+            Ok(None) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "code": "ALREADY_RUNNING",
+                        "message": "同一配置目录的管理后台已在运行，请直接连接已有后台"
+                    })
+                );
+                return ExitCode::from(3);
+            }
+            Err(e) => {
+                eprintln!("Mutex error: {e}");
+                return ExitCode::from(1);
+            }
+        };
+
+        let state_path = profile_dir.join("state.json");
+        let store = StateStore::new(&state_path);
+        let doc = if state_path.is_file() {
+            match store.load_for_boot() {
+                Ok(d) => d,
+                Err(e) => {
+                    eprintln!(
+                        "State file load failed (refusing silent takeover): {}",
+                        e.message
+                    );
+                    return ExitCode::from(4);
+                }
+            }
+        } else {
+            let fresh = StateDocument::new(&host_id);
+            let _ = store.save_atomic(&fresh, "init");
+            fresh
+        };
+
+        let listener = match TcpListener::bind(("127.0.0.1", bind_port)) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("Failed to bind daemon loopback port: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let local_addr = listener.local_addr().unwrap();
+        let token = random_hex(32);
+        let endpoint_path = profile_dir.join("daemon-endpoint.json");
+        let endpoint = DaemonEndpoint {
+            pid: std::process::id(),
+            addr: local_addr.to_string(),
+            token: token.clone(),
+            host_id: doc.host_id.clone(),
+            profile_dir: profile_dir.to_string_lossy().into_owned(),
+            started_at_unix: now_unix(),
+        };
+        let _ = fs::write(
+            &endpoint_path,
+            serde_json::to_string_pretty(&endpoint).unwrap(),
+        );
+
+        let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("tavern-daemon.exe"));
+        let ctx = Arc::new(DaemonCtx {
+            node_exe,
+            self_exe,
+            endpoint_path: endpoint_path.clone(),
+            token,
+            arbiter: OperationArbiter::new(doc),
+            store,
+            children: Mutex::new(HashMap::new()),
+            exit_requested: AtomicBool::new(false),
+        });
+
+        let _ = listener.set_nonblocking(true);
+        println!(
+            "{}",
+            serde_json::json!({
+                "ok": true,
+                "pid": std::process::id(),
+                "addr": local_addr.to_string(),
+                "endpoint": Path::new(&endpoint_path).to_string_lossy(),
+            })
+        );
+
+        while !ctx.exit_requested.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let c = Arc::clone(&ctx);
+                    thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                        if let Ok(req) = read_http_request(&mut stream) {
+                            let resp = dispatch(&c, req);
+                            write_http_response(&mut stream, &resp);
+                        }
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(30));
+                }
+                Err(_) => break,
+            }
+        }
+
+        // Wait briefly so final HTTP shutdown response flushes cleanly
+        thread::sleep(Duration::from_millis(150));
+        let _ = fs::remove_file(&ctx.endpoint_path);
+        ExitCode::SUCCESS
+    }
+}
+
+#[cfg(windows)]
+fn main() -> std::process::ExitCode {
+    app::run()
+}

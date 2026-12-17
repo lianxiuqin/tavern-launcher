@@ -42,6 +42,8 @@ pub struct RuntimeEvidence {
     pub working_dir: String,
     pub listening_addr: String,
     pub started_at_utc: String,
+    #[serde(default)]
+    pub process_creation_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,8 +225,14 @@ pub enum OperationKind {
     Start {
         port_externally_occupied: bool,
     },
+    UpdateStage {
+        stage: String,
+    },
     MarkRunning {
         evidence: RuntimeEvidence,
+    },
+    MarkFailed {
+        failure: FailureRecord,
     },
     Stop,
     MarkStopped,
@@ -498,6 +506,14 @@ impl OperationArbiter {
                     ),
                 )),
             },
+            OperationKind::UpdateStage { stage } => {
+                env.task_stage = Some(stage);
+                Ok(OperationOutcome::Accepted {
+                    request_id: req.request_id,
+                    env_id: Some(env_id),
+                    new_state: Some(env.state),
+                })
+            }
             OperationKind::MarkRunning { evidence } => {
                 if env.state != EnvLifecycleState::Starting {
                     return Err(CoreError::new(
@@ -513,6 +529,18 @@ impl OperationArbiter {
                     request_id: req.request_id,
                     env_id: Some(env_id),
                     new_state: Some(EnvLifecycleState::Running),
+                })
+            }
+            OperationKind::MarkFailed { failure } => {
+                env.state = EnvLifecycleState::Stopped;
+                env.last_reliable_state = EnvLifecycleState::Stopped;
+                env.task_stage = None;
+                env.runtime_evidence = None;
+                env.last_failure = Some(failure);
+                Ok(OperationOutcome::Accepted {
+                    request_id: req.request_id,
+                    env_id: Some(env_id),
+                    new_state: Some(EnvLifecycleState::Stopped),
                 })
             }
             OperationKind::Stop => match env.state {
