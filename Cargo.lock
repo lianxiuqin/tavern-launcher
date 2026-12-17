@@ -523,6 +523,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "jni",
+ "libc",
  "rand_core",
  "serde",
  "serde_json",

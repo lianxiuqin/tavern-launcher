@@ -197,4 +197,87 @@ mod android_jni {
         let out = check_base_dir_dispatch(&d);
         ret_str(&env, &out)
     }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_tavernlauncher_core_NativeCore_spawnProtectedNode<'local>(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        request_json: JString<'local>,
+    ) -> jstring {
+        #[derive(serde::Deserialize)]
+        struct SpawnReq {
+            node_exe: String,
+            working_dir: String,
+            args: Vec<String>,
+            env_pairs: Vec<(String, String)>,
+            log_file_path: String,
+        }
+        let raw = get_str(&mut env, &request_json);
+        let out = match serde_json::from_str::<SpawnReq>(&raw) {
+            Ok(req) => match crate::android_proc::spawn_protected_node(
+                &req.node_exe,
+                &req.working_dir,
+                &req.args,
+                &req.env_pairs,
+                &req.log_file_path,
+            ) {
+                Ok(res) => serde_json::to_string(&crate::error::ApiResponse::success(res))
+                    .unwrap_or_else(|_| r#"{"ok":false}"#.to_string()),
+                Err(e) => serde_json::to_string(&crate::error::ApiResponse::<()>::failure(e))
+                    .unwrap_or_else(|_| r#"{"ok":false}"#.to_string()),
+            },
+            Err(e) => {
+                let err = crate::error::CoreError::new(
+                    crate::error::ErrorCode::InvalidJson,
+                    format!("启动参数 JSON 无效: {e}"),
+                );
+                serde_json::to_string(&crate::error::ApiResponse::<()>::failure(err))
+                    .unwrap_or_else(|_| r#"{"ok":false}"#.to_string())
+            }
+        };
+        ret_str(&env, &out)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_tavernlauncher_core_NativeCore_isProcessOwned<'local>(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        pid: jni::sys::jint,
+        expected_working_dir: JString<'local>,
+    ) -> jni::sys::jboolean {
+        if pid <= 0 {
+            return 0;
+        }
+        let wd = get_str(&mut env, &expected_working_dir);
+        if crate::android_proc::is_process_owned(pid as u32, &wd) {
+            1
+        } else {
+            0
+        }
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_tavernlauncher_core_NativeCore_signalOwnedProcess<'local>(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        pid: jni::sys::jint,
+        expected_working_dir: JString<'local>,
+        force_kill: jni::sys::jboolean,
+    ) -> jstring {
+        let wd = get_str(&mut env, &expected_working_dir);
+        let out = if pid <= 0 {
+            serde_json::to_string(&crate::error::ApiResponse::success(false))
+                .unwrap_or_else(|_| r#"{"ok":false}"#.to_string())
+        } else {
+            match crate::android_proc::signal_owned_process(pid as u32, &wd, force_kill != 0) {
+                Ok(signaled) => {
+                    serde_json::to_string(&crate::error::ApiResponse::success(signaled))
+                        .unwrap_or_else(|_| r#"{"ok":false}"#.to_string())
+                }
+                Err(e) => serde_json::to_string(&crate::error::ApiResponse::<()>::failure(e))
+                    .unwrap_or_else(|_| r#"{"ok":false}"#.to_string()),
+            }
+        };
+        ret_str(&env, &out)
+    }
 }

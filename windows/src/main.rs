@@ -213,6 +213,52 @@ fn main() -> ExitCode {
                 Err(e) => emit_json(&ApiResponse::<()>::failure(e)),
             }
         }
+        #[cfg(target_os = "android")]
+        "verify-android-proc" => {
+            if args.len() < 3 {
+                return emit_json(&ApiResponse::<()>::failure(CoreError::new(
+                    ErrorCode::MissingConfig,
+                    "缺少参数: verify-android-proc <work-dir>",
+                )));
+            }
+            let wd = &args[2];
+            let log_path = format!("{wd}/proc-test.log");
+            let spawned = match tavern_core::android_proc::spawn_protected_node(
+                "/system/bin/sleep",
+                wd,
+                &["30".to_string()],
+                &[],
+                &log_path,
+            ) {
+                Ok(s) => s,
+                Err(e) => return emit_json(&ApiResponse::<()>::failure(e)),
+            };
+            let owned_right = tavern_core::android_proc::is_process_owned(spawned.pid, wd);
+            let owned_wrong = tavern_core::android_proc::is_process_owned(spawned.pid, "/");
+            let wrong_sig =
+                tavern_core::android_proc::signal_owned_process(spawned.pid, "/", false)
+                    .unwrap_or(true);
+            let right_sig = tavern_core::android_proc::signal_owned_process(spawned.pid, wd, false)
+                .unwrap_or(false);
+            let ok =
+                spawned.pdeathsig_armed && owned_right && !owned_wrong && !wrong_sig && right_sig;
+            let payload = serde_json::json!({
+                "pid": spawned.pid,
+                "pdeathsig_armed": spawned.pdeathsig_armed,
+                "owned_right_dir": owned_right,
+                "owned_wrong_dir": owned_wrong,
+                "wrong_dir_signal_refused": !wrong_sig,
+                "right_dir_sigterm_sent": right_sig,
+            });
+            if ok {
+                emit_json(&ApiResponse::success(payload))
+            } else {
+                emit_json(&ApiResponse::<()>::failure(CoreError::new(
+                    ErrorCode::IoError,
+                    format!("Android proc check failed: {payload}"),
+                )))
+            }
+        }
         other => {
             eprintln!("Unknown subcommand: {other}");
             ExitCode::from(2)

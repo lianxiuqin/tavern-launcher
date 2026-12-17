@@ -2,8 +2,8 @@ package org.tavernlauncher.core;
 
 /**
  * JNI bridge to the shared Rust core library (libtavern_core.so).
- * All manifest validation, path checks, and state rules execute in the same
- * compiled core shared with Windows x64.
+ * All manifest validation, path checks, and PR_SET_PDEATHSIG-protected Node
+ * process management execute in the same compiled Rust core.
  */
 public final class NativeCore {
     static {
@@ -22,4 +22,16 @@ public final class NativeCore {
     public static native String checkRelativePath(String rawPath);
 
     public static native String checkBaseDir(String rawDir);
+
+    /** Spawns Node with PR_SET_PDEATHSIG(SIGTERM) armed to prevent orphan leaks on Android 10-15. */
+    public static native String spawnProtectedNode(String requestJson);
+
+    /** Verifies /proc/<pid>/cwd matches expectedWorkingDir before any stop/kill action. */
+    public static native boolean isProcessOwned(int pid, String expectedWorkingDir);
+
+    /** Sends SIGTERM (forceKill=false) or SIGKILL (forceKill=true) after ownership verification. */
+    public static native String signalOwnedProcess(
+            int pid,
+            String expectedWorkingDir,
+            boolean forceKill);
 }

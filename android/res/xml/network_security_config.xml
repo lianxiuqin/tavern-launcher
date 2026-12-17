@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Strict network security policy (S06):
+  - Global cleartext HTTP is DISABLED by default.
+  - Cleartext HTTP is permitted ONLY for local loopback (*.localhost and 127.0.0.1)
+    to serve the on-device SillyTavern instance inside WebView.
+  - Remote paired PCs use encrypted channels (S10).
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+    </domain-config>
+</network-security-config>

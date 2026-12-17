@@ -1,3 +1,5 @@
+#[cfg(target_os = "android")]
+pub mod android_proc;
 pub mod bundle;
 pub mod error;
 pub mod ffi;

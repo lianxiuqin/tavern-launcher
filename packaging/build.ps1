@@ -121,7 +121,20 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
 
         $rawApk = Join-Path $apkWork "shell-unaligned.apk"
-        & (Join-Path $buildTools "aapt2.exe") link -I $androidJar --manifest (Join-Path $launcherRoot "android\AndroidManifest.xml") -o $rawApk
+        $manifestCopy = Join-Path $apkWork "AndroidManifest.xml"
+        Copy-Item -Force (Join-Path $launcherRoot "android\AndroidManifest.xml") $manifestCopy
+        $resDir = Join-Path $launcherRoot "android\res"
+        $resFlatZip = Join-Path $apkWork "compiled-res.zip"
+        $linkArgs = @("link", "-I", $androidJar, "--manifest", $manifestCopy, "-o", $rawApk)
+        if (Test-Path -LiteralPath $resDir) {
+            # Copy resources to ASCII temp path because Windows aapt2 fails on non-ASCII directory paths
+            $resCopy = Join-Path $apkWork "res"
+            Copy-Item -Recurse -Force $resDir $resCopy
+            & (Join-Path $buildTools "aapt2.exe") compile --dir $resCopy -o $resFlatZip
+            if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed" }
+            $linkArgs += @("-R", $resFlatZip)
+        }
+        & (Join-Path $buildTools "aapt2.exe") @linkArgs
         if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
         # Pack classes.dex + lib/arm64-v8a/libtavern_core.so (stored uncompressed for 16KB page compatibility)
