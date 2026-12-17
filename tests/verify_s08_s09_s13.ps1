@@ -1,6 +1,9 @@
 ﻿param(
     [Parameter(Mandatory = $false)]
-    [string]$OutDir = (Join-Path $env:LOCALAPPDATA ("TavernLauncher\evidence\" + (Get-Date -Format "yyyyMMdd-HHmm") + "-s08-s09-s13-verify"))
+    [string]$OutDir = (Join-Path $env:LOCALAPPDATA ("TavernLauncher\evidence\" + (Get-Date -Format "yyyyMMdd-HHmm") + "-s08-s09-s13-verify")),
+
+    [Parameter(Mandatory = $false)]
+    [string]$BuildDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,10 +12,12 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $launcherRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$buildOut = Join-Path $OutDir "build"
+$buildOut = if ($BuildDir) { $BuildDir } else { Join-Path $OutDir "build" }
 
-powershell -ExecutionPolicy Bypass -File (Join-Path $launcherRoot "packaging\build.ps1") -OutDir $buildOut | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "Build & unit checks failed" }
+if (-not (Test-Path -LiteralPath (Join-Path $buildOut "windows-x64\tavern-daemon.exe"))) {
+    powershell -ExecutionPolicy Bypass -File (Join-Path $launcherRoot "packaging\build.ps1") -OutDir $buildOut | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Build & unit checks failed" }
+}
 
 $daemonExe = Join-Path $buildOut "windows-x64\tavern-daemon.exe"
 $cliExe = Join-Path $buildOut "windows-x64\tavern-cli.exe"
@@ -36,9 +41,14 @@ function Invoke-ApiRaw([string]$Method, [string]$Url, [hashtable]$Headers, [stri
     } catch {
         $webResp = $_.Exception.Response
         if ($webResp) {
-            $sr = New-Object System.IO.StreamReader($webResp.GetResponseStream())
-            $txt = $sr.ReadToEnd()
-            $sr.Close()
+            $txt = ""
+            if ($_.ErrorDetails -and $_.ErrorDetails.Message) {
+                $txt = $_.ErrorDetails.Message
+            } else {
+                $sr = New-Object System.IO.StreamReader($webResp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+                $txt = $sr.ReadToEnd()
+                $sr.Close()
+            }
             return [pscustomobject]@{ status = [int]$webResp.StatusCode; body = $txt }
         }
         throw
@@ -114,7 +124,7 @@ try {
     $diagFile = Join-Path $OutDir "redacted-diagnostics.json"
     $diagExp = Invoke-ApiRaw "POST" "$base/api/v1/diagnostics/export" $h (@{ out_path = $diagFile } | ConvertTo-Json)
     if ($diagExp.status -ne 200) { throw "Diagnostics export failed" }
-    $diagText = Get-Content -Raw -LiteralPath $diagFile
+    $diagText = [System.IO.File]::ReadAllText($diagFile, [System.Text.Encoding]::UTF8)
     if ($diagText -match $secretSentinel -or $diagText -match "C:\\Users\\alice") {
         throw "Diagnostics redaction LEAKED sensitive data!"
     }
