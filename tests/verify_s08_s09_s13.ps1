@@ -195,15 +195,14 @@ try {
     New-Item -ItemType Directory -Force -Path "$envD\program\stock" | Out-Null
     Write-Utf8NoBom "$envD\program\stock\server.js" "// ST 1.19.1 build 1"
 
-    $keyGen = (& $cliExe gen-keypair "s13-test-key" | ConvertFrom-Json).data
-    $secKeyFile = Join-Path $work "s13-test-secret.key"
-    Write-Utf8NoBom $secKeyFile $keyGen.secret_key_base64
+    $kpFile = Join-Path $work "s13-test-keypair.json"
+    $keyGen = (& $cliExe keygen "s13-test-key" $kpFile | ConvertFrom-Json).data
 
     function Build-SignedStBundle([int]$buildNum) {
         $src = Join-Path $work "bundle-src-b$buildNum"
         New-Item -ItemType Directory -Force -Path "$src\stock" | Out-Null
         $srvPath = "$src\stock\server.js"
-        Write-Utf8NoBom $srvPath "// ST 1.19.1 build $buildNum"
+        Write-Utf8NoBom $srvPath ("// ST 1.19.1 build $buildNum`n" + ("// padding line for realistic manifest extracted_size >= download_size`n" * 20))
         $srvSha = (Get-FileHash -Algorithm SHA256 $srvPath).Hash.ToLowerInvariant()
         $srvLen = (Get-Item $srvPath).Length
         $zipPath = Join-Path $work "st-1.19.1-win-x64-b$buildNum.zip"
@@ -212,13 +211,14 @@ try {
         $zipSha = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
         $zipLen = (Get-Item $zipPath).Length
 
-        $digestInput = "stock/server.js:${srvLen}:${srvSha}`n"
+        $digestInput = "stock/server.js:${srvSha}`n"
         $sha = [System.Security.Cryptography.SHA256]::Create()
         $filesDigest = ([System.BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($digestInput)))).Replace("-", "").ToLowerInvariant()
 
         $manifest = [ordered]@{
             format_version = 1
             app_id = "sillytavern"
+            variant = "stock"
             st_version = "1.19.1"
             build_number = $buildNum
             platform = "windows"
@@ -227,15 +227,18 @@ try {
             entry = "stock/server.js"
             download_size = $zipLen
             extracted_size = $srvLen
-            files_digest = $filesDigest
-            package_sha256 = $zipSha
+            package_bytes = $zipLen
+            files_digest_sha256 = $filesDigest
+            sha256 = $zipSha
             signature_algorithm = "ed25519"
             key_id = $keyGen.key_id
         }
         $mfFile = Join-Path $work "manifest-b$buildNum.json"
+        $signedFile = Join-Path $work "signed-b$buildNum.json"
         Write-Utf8NoBom $mfFile ($manifest | ConvertTo-Json -Depth 6)
-        $envObj = (& $cliExe sign-manifest $mfFile $secKeyFile | ConvertFrom-Json).data
-        return [pscustomobject]@{ zip = $zipPath; envelope = $envObj }
+        $signOut = & $cliExe sign-manifest $mfFile $kpFile $signedFile | ConvertFrom-Json
+        if (-not $signOut.ok) { throw "sign-manifest failed: $($signOut | ConvertTo-Json -Depth 6)" }
+        return [pscustomobject]@{ zip = $zipPath; envelope = $signOut.data }
     }
 
     $b2 = Build-SignedStBundle 2

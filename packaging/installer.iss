@@ -5,8 +5,16 @@
 ; - In-place upgrade preserving user data, pairing keys, environments, and fixed Node 24.24.0
 ; - Uninstall backup reminder without deleting user environment data directories
 
+#ifndef AppVersion
+  #define AppVersion "0.1.0-dev.1"
+#endif
+#ifndef OutName
+  #define OutName "setup"
+#endif
+#ifndef OutDir
+  #define OutDir "..\dist\installer"
+#endif
 #define AppName "Tavern Launcher"
-#define AppVersion "0.1.0-dev.1"
 #define AppPublisher "Tavern Launcher Contributors"
 #define AppExeName "tavern-launcher.exe"
 
@@ -25,7 +33,8 @@ UsePreviousTasks=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-OutputBaseFilename=setup
+OutputDir={#OutDir}
+OutputBaseFilename={#OutName}
 Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern
@@ -46,6 +55,7 @@ Source: "{#DistDir}\windows-x64\tavern-cli.exe"; DestDir: "{app}"; Flags: ignore
 Source: "{#DistDir}\windows-x64\tavern_core.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#NodeDir}\node.exe"; DestDir: "{app}\runtime"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\docs\USER_GUIDE_ZH_CN.md"; DestDir: "{app}"; DestName: "user-guide-zh-CN.md"; Flags: ignoreversion
 
 [Icons]
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
@@ -58,6 +68,11 @@ Filename: "{app}\{#AppExeName}"; Description: "启动 {#AppName}"; Flags: nowait
 [Code]
 function InitializeUninstall(): Boolean;
 begin
+  if UninstallSilent() then
+  begin
+    Result := True;
+    exit;
+  end;
   Result := MsgBox(
     '卸载 Tavern Launcher 前，请确认您已备份所有重要的酒馆角色、聊天记录与扩展数据。' + #13#10 +
     '卸载程序仅移除启动器本体与内置运行时，您的自定义环境数据目录将被保留。' + #13#10#13#10 +
