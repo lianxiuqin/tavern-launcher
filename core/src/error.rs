@@ -20,6 +20,14 @@ pub enum ErrorCode {
     InvalidDigest,
     UnsupportedSignatureAlgorithm,
     EmptyKeyId,
+    UnknownKeyId,
+    SignatureInvalid,
+    ArchiveCorrupted,
+    FilesDigestMismatch,
+    InsufficientSpace,
+    TargetAlreadyExists,
+    RuntimeDamaged,
+    IoError,
     PathEmpty,
     PathAbsolute,
     PathTraversal,
@@ -31,6 +39,11 @@ pub enum ErrorCode {
     EnvNotStopped,
     ConflictOperation,
     PortInUse,
+    DirectoryConflict,
+    GlobalShuttingDown,
+    StateCorrupted,
+    EnvironmentNotFound,
+    InvalidStateTransition,
 }
 
 impl ErrorCode {
@@ -51,6 +64,14 @@ impl ErrorCode {
             Self::InvalidDigest => "error.manifest.invalid_digest",
             Self::UnsupportedSignatureAlgorithm => "error.manifest.unsupported_signature_algo",
             Self::EmptyKeyId => "error.manifest.empty_key_id",
+            Self::UnknownKeyId => "error.signature.unknown_key_id",
+            Self::SignatureInvalid => "error.signature.invalid",
+            Self::ArchiveCorrupted => "error.archive.corrupted",
+            Self::FilesDigestMismatch => "error.archive.files_digest_mismatch",
+            Self::InsufficientSpace => "error.disk.insufficient_space",
+            Self::TargetAlreadyExists => "error.install.target_already_exists",
+            Self::RuntimeDamaged => "error.runtime.damaged",
+            Self::IoError => "error.io.failed",
             Self::PathEmpty => "error.path.empty",
             Self::PathAbsolute => "error.path.absolute",
             Self::PathTraversal => "error.path.traversal",
@@ -62,6 +83,11 @@ impl ErrorCode {
             Self::EnvNotStopped => "error.env.not_stopped",
             Self::ConflictOperation => "error.task.conflict",
             Self::PortInUse => "error.env.port_in_use",
+            Self::DirectoryConflict => "error.env.directory_conflict",
+            Self::GlobalShuttingDown => "error.system.shutting_down",
+            Self::StateCorrupted => "error.state.corrupted",
+            Self::EnvironmentNotFound => "error.env.not_found",
+            Self::InvalidStateTransition => "error.state.invalid_transition",
         }
     }
 }

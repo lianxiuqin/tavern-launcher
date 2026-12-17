@@ -1,0 +1,24 @@
+name: Tavern Launcher CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  core-and-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-pc-windows-msvc, aarch64-linux-android
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy static checks
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit & concurrency tests (S02/S03/S04)
+        run: cargo test --workspace
+      - name: Build Windows x64 release
+        run: cargo build --release --target x86_64-pc-windows-msvc --workspace

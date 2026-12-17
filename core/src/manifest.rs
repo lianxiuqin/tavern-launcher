@@ -149,14 +149,15 @@ pub fn validate_manifest_json(
     raw_json: &str,
     expected_target: &TargetSpec,
 ) -> Result<ValidatedManifest, CoreError> {
-    if raw_json.trim().is_empty() {
+    let cleaned = raw_json.trim_start_matches('\u{feff}');
+    if cleaned.trim().is_empty() {
         return Err(CoreError::new(
             ErrorCode::MissingConfig,
             "清单内容为空或配置文件缺失",
         ));
     }
 
-    let manifest: BundleManifest = serde_json::from_str(raw_json)
+    let manifest: BundleManifest = serde_json::from_str(cleaned)
         .map_err(|e| CoreError::new(ErrorCode::InvalidJson, format!("清单 JSON 解析失败: {e}")))?;
 
     validate_manifest(&manifest, expected_target)

@@ -1,12 +1,46 @@
 use std::env;
 use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
 
+use tavern_core::bundle::{check_runtime_health, install_verified_bundle};
 use tavern_core::error::{ApiResponse, CoreError, ErrorCode};
 use tavern_core::ffi::{
     check_base_dir_dispatch, check_relative_path_dispatch, core_version_json,
     validate_manifest_dispatch,
 };
+use tavern_core::manifest::{BundleManifest, TargetSpec};
+use tavern_core::signing::{
+    generate_ed25519_keypair, sign_manifest_with_secret_b64, KeyPairExport, SignedBundleEnvelope,
+    TrustedKeyRing,
+};
+
+fn read_json_file<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, CoreError> {
+    let raw = fs::read_to_string(path)
+        .map_err(|e| CoreError::new(ErrorCode::MissingConfig, e.to_string()))?;
+    let cleaned = raw.trim_start_matches('\u{feff}');
+    serde_json::from_str(cleaned).map_err(|e| CoreError::new(ErrorCode::InvalidJson, e.to_string()))
+}
+
+fn emit_json<T: serde::Serialize>(resp: &ApiResponse<T>) -> ExitCode {
+    println!("{}", serde_json::to_string(resp).unwrap());
+    if resp.ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+fn parse_target(platform: &str, arch: &str) -> Result<TargetSpec, CoreError> {
+    match (platform, arch) {
+        ("windows", "x64") => Ok(TargetSpec::windows_x64()),
+        ("android", "arm64") => Ok(TargetSpec::android_arm64()),
+        _ => Err(CoreError::new(
+            ErrorCode::PlatformMismatch,
+            format!("不支持的目标平台组合: {platform}/{arch}"),
+        )),
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
@@ -16,6 +50,10 @@ fn main() -> ExitCode {
         eprintln!("  tavern-cli validate-manifest <path> <platform> <arch>");
         eprintln!("  tavern-cli check-path <relative-path>");
         eprintln!("  tavern-cli check-base-dir <dir-path>");
+        eprintln!("  tavern-cli keygen <key-id> <out-keypair.json>");
+        eprintln!("  tavern-cli sign-manifest <manifest.json> <keypair.json> <out-signed.json>");
+        eprintln!("  tavern-cli verify-and-install <signed.json> <bundle.zip> <dest-dir> <platform> <arch> <keyring.json> <avail-bytes> <staging-token>");
+        eprintln!("  tavern-cli check-runtime <binary-path> <expected-sha256>");
         return ExitCode::from(2);
     }
 
@@ -30,11 +68,7 @@ fn main() -> ExitCode {
                     ErrorCode::MissingConfig,
                     "缺少参数: validate-manifest <path> <platform> <arch>",
                 );
-                println!(
-                    "{}",
-                    serde_json::to_string(&ApiResponse::<()>::failure(err)).unwrap()
-                );
-                return ExitCode::from(2);
+                return emit_json(&ApiResponse::<()>::failure(err));
             }
             let path = &args[2];
             let platform = &args[3];
@@ -46,11 +80,7 @@ fn main() -> ExitCode {
                         ErrorCode::MissingConfig,
                         format!("无法读取清单或配置文件: {path}"),
                     );
-                    println!(
-                        "{}",
-                        serde_json::to_string(&ApiResponse::<()>::failure(err)).unwrap()
-                    );
-                    return ExitCode::from(1);
+                    return emit_json(&ApiResponse::<()>::failure(err));
                 }
             };
             let out = validate_manifest_dispatch(&content, platform, arch);
@@ -79,6 +109,108 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
+            }
+        }
+        "keygen" => {
+            if args.len() < 4 {
+                return emit_json(&ApiResponse::<()>::failure(CoreError::new(
+                    ErrorCode::MissingConfig,
+                    "缺少参数: keygen <key-id> <out-keypair.json>",
+                )));
+            }
+            let kp = generate_ed25519_keypair(&args[2]);
+            let json = serde_json::to_string_pretty(&kp).unwrap();
+            if let Err(e) = fs::write(&args[3], json) {
+                return emit_json(&ApiResponse::<()>::failure(CoreError::new(
+                    ErrorCode::IoError,
+                    format!("写入测试密钥文件失败: {e}"),
+                )));
+            }
+            emit_json(&ApiResponse::success(serde_json::json!({
+                "key_id": kp.key_id,
+                "public_key_base64": kp.public_key_base64
+            })))
+        }
+        "sign-manifest" => {
+            if args.len() < 5 {
+                return emit_json(&ApiResponse::<()>::failure(CoreError::new(
+                    ErrorCode::MissingConfig,
+                    "缺少参数: sign-manifest <manifest.json> <keypair.json> <out-signed.json>",
+                )));
+            }
+            let manifest: BundleManifest = match read_json_file(&args[2]) {
+                Ok(m) => m,
+                Err(e) => return emit_json(&ApiResponse::<()>::failure(e)),
+            };
+            let kp: KeyPairExport = match read_json_file(&args[3]) {
+                Ok(k) => k,
+                Err(e) => return emit_json(&ApiResponse::<()>::failure(e)),
+            };
+            match sign_manifest_with_secret_b64(&manifest, &kp.secret_key_base64) {
+                Ok(env) => {
+                    let pretty = serde_json::to_string_pretty(&env).unwrap();
+                    if let Err(e) = fs::write(&args[4], pretty) {
+                        return emit_json(&ApiResponse::<()>::failure(CoreError::new(
+                            ErrorCode::IoError,
+                            format!("写入签名清单失败: {e}"),
+                        )));
+                    }
+                    emit_json(&ApiResponse::success(env))
+                }
+                Err(e) => emit_json(&ApiResponse::<()>::failure(e)),
+            }
+        }
+        "verify-and-install" => {
+            if args.len() < 10 {
+                return emit_json(&ApiResponse::<()>::failure(CoreError::new(
+                    ErrorCode::MissingConfig,
+                    "缺少参数: verify-and-install <signed.json> <bundle.zip> <dest-dir> <platform> <arch> <keyring.json> <avail-bytes> <staging-token>",
+                )));
+            }
+            let envelope: SignedBundleEnvelope = match read_json_file(&args[2]) {
+                Ok(v) => v,
+                Err(e) => return emit_json(&ApiResponse::<()>::failure(e)),
+            };
+            let target = match parse_target(&args[5], &args[6]) {
+                Ok(t) => t,
+                Err(e) => return emit_json(&ApiResponse::<()>::failure(e)),
+            };
+            let keyring: TrustedKeyRing = match read_json_file(&args[7]) {
+                Ok(k) => k,
+                Err(e) => return emit_json(&ApiResponse::<()>::failure(e)),
+            };
+            let avail_bytes: u64 = match args[8].parse() {
+                Ok(n) => n,
+                Err(_) => {
+                    return emit_json(&ApiResponse::<()>::failure(CoreError::new(
+                        ErrorCode::InvalidSize,
+                        "可用空间字节数必须为非负整数",
+                    )))
+                }
+            };
+            match install_verified_bundle(
+                &envelope,
+                Path::new(&args[3]),
+                Path::new(&args[4]),
+                &target,
+                &keyring,
+                avail_bytes,
+                &args[9],
+            ) {
+                Ok(rep) => emit_json(&ApiResponse::success(rep)),
+                Err(e) => emit_json(&ApiResponse::<()>::failure(e)),
+            }
+        }
+        "check-runtime" => {
+            if args.len() < 4 {
+                return emit_json(&ApiResponse::<()>::failure(CoreError::new(
+                    ErrorCode::MissingConfig,
+                    "缺少参数: check-runtime <binary-path> <expected-sha256>",
+                )));
+            }
+            match check_runtime_health(Path::new(&args[2]), &args[3]) {
+                Ok(rep) => emit_json(&ApiResponse::success(rep)),
+                Err(e) => emit_json(&ApiResponse::<()>::failure(e)),
             }
         }
         other => {
