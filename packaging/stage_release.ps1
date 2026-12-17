@@ -70,7 +70,7 @@ $rtLock = Join-Path $workspaceRoot "tools\launcher-replay\android\runtime-lock.j
     --runtime-lock $rtLock
 if ($LASTEXITCODE -ne 0) { throw "pack_st_bundle.py failed" }
 
-foreach ($f in Get-ChildItem -LiteralPath $stWork -File | Where-Object { $_.Name -like "st-1.19.1-*.zip" -or $_.Name -like "st-1.19.1-*.signed.json" }) {
+foreach ($f in Get-ChildItem -LiteralPath $stWork -File | Where-Object { $_.Name -like "st-1.19.1-*.zip" -or $_.Name -like "st-1.19.1-*.manifest.json" }) {
     Copy-Item -Force $f.FullName (Join-Path $pubDir $f.Name)
 }
 
