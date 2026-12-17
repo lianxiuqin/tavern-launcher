@@ -53,6 +53,25 @@ mod app {
         port: u16,
     }
 
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct FaultEvent {
+        fault_id: String,
+        unix_ts: u64,
+        env_id: String,
+        display_name: String,
+        pid: u32,
+        exit_code: Option<u32>,
+        kind: String,
+        message: String,
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize)]
+    struct TakeoverReport {
+        taken_over: Vec<String>,
+        marked_stopped: Vec<String>,
+        needs_inspection: Vec<String>,
+    }
+
     #[derive(Debug, Serialize, Deserialize)]
     struct DaemonEndpoint {
         pid: u32,
@@ -67,10 +86,13 @@ mod app {
         node_exe: PathBuf,
         self_exe: PathBuf,
         endpoint_path: PathBuf,
+        faults_path: PathBuf,
         token: String,
         arbiter: OperationArbiter,
         store: StateStore,
         children: Mutex<HashMap<String, ManagedChild>>,
+        faults: Mutex<Vec<FaultEvent>>,
+        takeover: Mutex<TakeoverReport>,
         exit_requested: AtomicBool,
     }
 
@@ -78,6 +100,18 @@ mod app {
         fn persist(&self, req_id: &str) {
             let snap = self.arbiter.snapshot();
             let _ = self.store.save_atomic(&snap, req_id);
+        }
+
+        fn record_fault(&self, ev: FaultEvent) {
+            let mut list = self.faults.lock().unwrap();
+            list.push(ev);
+            if list.len() > 200 {
+                let drop_n = list.len() - 200;
+                list.drain(0..drop_n);
+            }
+            if let Ok(json) = serde_json::to_string_pretty(&*list) {
+                let _ = fs::write(&self.faults_path, json);
+            }
         }
 
         fn send_graceful_ctrl_c(&self, pid: u32) -> Result<(), String> {
@@ -743,6 +777,11 @@ mod app {
                 "pid": std::process::id(),
                 "core_version": env!("CARGO_PKG_VERSION"),
                 "active_children": ctx.children.lock().unwrap().len(),
+                "takeover": *ctx.takeover.lock().unwrap(),
+            })),
+            ("GET", ["api", "v1", "faults"]) => json_ok(serde_json::json!({
+                "faults": *ctx.faults.lock().unwrap(),
+                "takeover": *ctx.takeover.lock().unwrap(),
             })),
             ("GET", ["api", "v1", "environments"]) => json_ok(ctx.arbiter.snapshot()),
             ("POST", ["api", "v1", "environments"]) => {
@@ -1054,15 +1093,100 @@ mod app {
         );
 
         let self_exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("tavern-daemon.exe"));
+        let faults_path = profile_dir.join("faults.json");
+        let existing_faults: Vec<FaultEvent> = fs::read_to_string(&faults_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
         let ctx = Arc::new(DaemonCtx {
             node_exe,
             self_exe,
             endpoint_path: endpoint_path.clone(),
+            faults_path,
             token,
             arbiter: OperationArbiter::new(doc),
             store,
             children: Mutex::new(HashMap::new()),
+            faults: Mutex::new(existing_faults),
+            takeover: Mutex::new(TakeoverReport {
+                taken_over: Vec::new(),
+                marked_stopped: Vec::new(),
+                needs_inspection: Vec::new(),
+            }),
             exit_requested: AtomicBool::new(false),
+        });
+
+        // S12: Reconcile Unknown environments individually on manual daemon recovery.
+        // Never trust PID or port alone: verify PID alive + creation_time + exe_path + listener owner + HTTP.
+        reconcile_on_boot(&ctx);
+
+        // S12: Background unexpected-exit watchdog (records fault & stops env without auto-restart).
+        let watchdog_ctx = Arc::clone(&ctx);
+        thread::spawn(move || {
+            while !watchdog_ctx.exit_requested.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(400));
+                let snap = watchdog_ctx.arbiter.snapshot();
+                let tracked: Vec<(String, ManagedChild)> = watchdog_ctx
+                    .children
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+
+                for (env_id, child) in tracked {
+                    let Some(rec) = snap.environments.get(&env_id) else {
+                        continue;
+                    };
+                    // Only flag unexpected exits for already-Running environments
+                    // (startup failures and user-initiated Stopping/Stopped are NOT unexpected exits).
+                    if rec.state != EnvLifecycleState::Running {
+                        continue;
+                    }
+                    let alive_and_ours = match inspect_process(child.pid) {
+                        Some(info) => {
+                            info.alive && info.creation_time_100ns == child.creation_time_100ns
+                        }
+                        None => false,
+                    };
+                    if !alive_and_ours {
+                        let exit_code = inspect_process(child.pid).and_then(|i| i.exit_code);
+                        watchdog_ctx.children.lock().unwrap().remove(&env_id);
+                        let msg = format!(
+                            "已就绪的酒馆进程意外退出（pid={}，exit={:?}），已保持停止等待管理员决定是否重启",
+                            child.pid, exit_code
+                        );
+                        let _ = watchdog_ctx.arbiter.execute(OperationRequest {
+                            request_id: format!("fault-{env_id}-{}", now_unix()),
+                            target_env_id: Some(env_id.clone()),
+                            actor_id: "watchdog".to_string(),
+                            kind: OperationKind::MarkFailed {
+                                failure: FailureRecord {
+                                    stage: "running_unexpected_exit".to_string(),
+                                    code: ErrorCode::IoError,
+                                    message: msg.clone(),
+                                    retryable_actions: vec![
+                                        "restart_env".to_string(),
+                                        "view_log".to_string(),
+                                    ],
+                                },
+                            },
+                        });
+                        watchdog_ctx.persist(&format!("fault-{env_id}"));
+                        watchdog_ctx.record_fault(FaultEvent {
+                            fault_id: format!("flt-{}", random_hex(6)),
+                            unix_ts: now_unix(),
+                            env_id,
+                            display_name: rec.display_name.clone(),
+                            pid: child.pid,
+                            exit_code,
+                            kind: "unexpected_exit".to_string(),
+                            message: msg,
+                        });
+                    }
+                }
+            }
         });
 
         let _ = listener.set_nonblocking(true);
@@ -1100,6 +1224,110 @@ mod app {
         thread::sleep(Duration::from_millis(150));
         let _ = fs::remove_file(&ctx.endpoint_path);
         ExitCode::SUCCESS
+    }
+
+    fn verify_st_http_ready(port: u16, host: &str) -> bool {
+        if let Ok((status, body)) = probe_http_get(port, host, "/version", Duration::from_secs(2)) {
+            if status == 200 && body.contains(SUPPORTED_ST_VERSION) {
+                return true;
+            }
+            if status == 401 || status == 403 {
+                if let Ok((200, login_body)) =
+                    probe_http_get(port, host, "/login?noauto=1", Duration::from_secs(2))
+                {
+                    if login_body.contains("SillyTavern") {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn reconcile_on_boot(ctx: &Arc<DaemonCtx>) {
+        let snap = ctx.arbiter.snapshot();
+        let mut report = TakeoverReport {
+            taken_over: Vec::new(),
+            marked_stopped: Vec::new(),
+            needs_inspection: Vec::new(),
+        };
+
+        for (env_id, rec) in &snap.environments {
+            if rec.state != EnvLifecycleState::Unknown {
+                continue;
+            }
+            let owner_pid = tcp_listener_owner_pid(rec.fixed_port);
+            let verified_takeover = rec.runtime_evidence.as_ref().and_then(|ev| {
+                let info = inspect_process(ev.pid)?;
+                let creation_ok = ev
+                    .process_creation_id
+                    .map(|cid| info.creation_time_100ns == cid)
+                    .unwrap_or(false);
+                let exe_ok = info.exe_path.to_lowercase() == ev.executable_path.to_lowercase();
+                let port_ok = owner_pid == Some(ev.pid);
+                if info.alive
+                    && creation_ok
+                    && exe_ok
+                    && port_ok
+                    && verify_st_http_ready(rec.fixed_port, &rec.local_hostname)
+                {
+                    Some((ev.clone(), info))
+                } else {
+                    None
+                }
+            });
+
+            if let Some((ev, info)) = verified_takeover {
+                ctx.children.lock().unwrap().insert(
+                    env_id.clone(),
+                    ManagedChild {
+                        pid: ev.pid,
+                        creation_time_100ns: info.creation_time_100ns,
+                        exe_path: info.exe_path,
+                        port: rec.fixed_port,
+                    },
+                );
+                let _ = ctx.arbiter.execute(OperationRequest {
+                    request_id: format!("takeover-{env_id}"),
+                    target_env_id: Some(env_id.clone()),
+                    actor_id: "daemon-recovery".to_string(),
+                    kind: OperationKind::MarkTakenOver { evidence: ev },
+                });
+                report.taken_over.push(env_id.clone());
+            } else if owner_pid.is_none() {
+                // Previous process exited cleanly or died while daemon was down; keep Stopped.
+                let _ = ctx.arbiter.execute(OperationRequest {
+                    request_id: format!("boot-stop-{env_id}"),
+                    target_env_id: Some(env_id.clone()),
+                    actor_id: "daemon-recovery".to_string(),
+                    kind: OperationKind::MarkStopped,
+                });
+                report.marked_stopped.push(env_id.clone());
+            } else {
+                // Port is occupied by an unverified/external process: mark Unknown + needs_manual_inspection.
+                // NEVER take over, NEVER kill, NEVER duplicate-start!
+                let _ = ctx.arbiter.execute(OperationRequest {
+                    request_id: format!("inspect-{env_id}"),
+                    target_env_id: Some(env_id.clone()),
+                    actor_id: "daemon-recovery".to_string(),
+                    kind: OperationKind::MarkNeedsInspection {
+                        failure: FailureRecord {
+                            stage: "boot_takeover_verification".to_string(),
+                            code: ErrorCode::PortInUse,
+                            message: format!(
+                                "端口 {} 已被归属不明进程（PID={:?}）占用，拒绝接管、拒绝终止且不重复启动，请人工检查",
+                                rec.fixed_port, owner_pid
+                            ),
+                            retryable_actions: vec!["inspect_port".to_string(), "change_port".to_string()],
+                        },
+                    },
+                });
+                report.needs_inspection.push(env_id.clone());
+            }
+        }
+
+        ctx.persist("boot-reconcile");
+        *ctx.takeover.lock().unwrap() = report;
     }
 }
 

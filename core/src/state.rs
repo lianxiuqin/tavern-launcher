@@ -231,6 +231,12 @@ pub enum OperationKind {
     MarkRunning {
         evidence: RuntimeEvidence,
     },
+    MarkTakenOver {
+        evidence: RuntimeEvidence,
+    },
+    MarkNeedsInspection {
+        failure: FailureRecord,
+    },
     MarkFailed {
         failure: FailureRecord,
     },
@@ -529,6 +535,34 @@ impl OperationArbiter {
                     request_id: req.request_id,
                     env_id: Some(env_id),
                     new_state: Some(EnvLifecycleState::Running),
+                })
+            }
+            OperationKind::MarkTakenOver { evidence } => {
+                if env.state != EnvLifecycleState::Unknown {
+                    return Err(CoreError::new(
+                        ErrorCode::InvalidStateTransition,
+                        format!("仅 Unknown 状态可执行接管，当前为 {:?}", env.state),
+                    ));
+                }
+                env.state = EnvLifecycleState::Running;
+                env.last_reliable_state = EnvLifecycleState::Running;
+                env.task_stage = None;
+                env.last_failure = None;
+                env.runtime_evidence = Some(evidence);
+                Ok(OperationOutcome::Accepted {
+                    request_id: req.request_id,
+                    env_id: Some(env_id),
+                    new_state: Some(EnvLifecycleState::Running),
+                })
+            }
+            OperationKind::MarkNeedsInspection { failure } => {
+                env.state = EnvLifecycleState::Unknown;
+                env.task_stage = Some("needs_manual_inspection".to_string());
+                env.last_failure = Some(failure);
+                Ok(OperationOutcome::Accepted {
+                    request_id: req.request_id,
+                    env_id: Some(env_id),
+                    new_state: Some(EnvLifecycleState::Unknown),
                 })
             }
             OperationKind::MarkFailed { failure } => {

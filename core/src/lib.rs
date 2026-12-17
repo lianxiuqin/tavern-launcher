@@ -10,6 +10,7 @@ pub mod pairing;
 pub mod path_guard;
 pub mod signing;
 pub mod state;
+pub mod update;
 
 #[cfg(test)]
 mod tests {
@@ -1236,5 +1237,157 @@ mod tests {
                 now + 40
             )
             .is_ok());
+    }
+
+    // === S13 Tests: Transactional ST bundle update, fault injection, backup rotation ===
+
+    #[test]
+    fn s13_update_transaction_fault_injection_and_single_auto_backup_rotation() {
+        use crate::update::{
+            evaluate_st_update_preflight, execute_st_update_transaction, UpdateFaultPoint,
+            UpdateStage,
+        };
+
+        let dir = temp_test_dir("s13-update");
+        let slots = dir.join("slots");
+        fs::create_dir_all(&slots).unwrap();
+
+        let mut env = make_env("env-u1", "更新演练", &dir, 28901);
+        let prog1 = PathBuf::from(&env.program_root);
+        let data1 = PathBuf::from(&env.data_root);
+        fs::create_dir_all(prog1.join("stock/public/scripts/extensions/third-party/ext1")).unwrap();
+        fs::create_dir_all(data1.join("chats")).unwrap();
+        fs::write(
+            prog1.join("stock/server.js"),
+            b"// locally edited server.js",
+        )
+        .unwrap();
+        fs::write(prog1.join("config.yaml"), b"port: 28901\n").unwrap();
+        fs::write(
+            prog1.join("stock/public/scripts/extensions/third-party/ext1/a.js"),
+            b"ext-v1",
+        )
+        .unwrap();
+        fs::write(data1.join("chats/c1.jsonl"), b"{\"mes\":\"keep-me\"}\n").unwrap();
+
+        let b2_dir = dir.join("pkg-b2");
+        fs::create_dir_all(&b2_dir).unwrap();
+        let (zip_b2, mut env_b2, _ring_b2) = build_signed_test_bundle(
+            &b2_dir,
+            TargetPlatform::Windows,
+            TargetArch::X64,
+            &[("stock/server.js", b"// clean build 2 server.js")],
+        );
+        let kp2 = generate_ed25519_keypair("s13-key");
+        let mut ring2 = TrustedKeyRing::new();
+        ring2.insert_base64(&kp2.key_id, &kp2.public_key_base64);
+        env_b2.manifest.build_number = 2;
+        env_b2.manifest.key_id = kp2.key_id.clone();
+        let signed_b2 =
+            sign_manifest_with_secret_b64(&env_b2.manifest, &kp2.secret_key_base64).unwrap();
+
+        let mut baseline = BTreeMap::new();
+        baseline.insert("stock/server.js".to_string(), "11".repeat(32));
+        let pre = evaluate_st_update_preflight(
+            &env,
+            &signed_b2,
+            &TargetSpec::windows_x64(),
+            &ring2,
+            &baseline,
+            1_000_000_000,
+        )
+        .unwrap();
+        assert!(!pre.auto_checked);
+        assert!(pre.requires_local_edit_confirmation);
+        assert!(pre
+            .local_program_diff
+            .modified
+            .contains(&"stock/server.js".to_string()));
+
+        // 1. Fault injection at AutoVerify: must NOT rotate backup or switch pointers
+        let orig_prog = env.program_root.clone();
+        let res_fail = execute_st_update_transaction(
+            &mut env,
+            &signed_b2,
+            &zip_b2,
+            &TargetSpec::windows_x64(),
+            &ring2,
+            &slots,
+            1_000_000_000,
+            true,
+            true,
+            Some(UpdateFaultPoint::FailDuringAutoVerify),
+            |_, _, _| Ok(()),
+        );
+        assert!(!res_fail.succeeded);
+        assert_eq!(res_fail.failed_stage, Some(UpdateStage::AutoVerify));
+        assert!(!res_fail.auto_backup_rotated);
+        assert_eq!(env.program_root, orig_prog);
+        assert_eq!(env.build_number, 1);
+        assert!(res_fail
+            .manual_recovery_options
+            .contains(&"manual_reopen_previous".to_string()));
+
+        let _ = fs::remove_dir_all(slots.join("slot-b2-env-u1"));
+
+        // 2. Successful update to build #2
+        let res_ok2 = execute_st_update_transaction(
+            &mut env,
+            &signed_b2,
+            &zip_b2,
+            &TargetSpec::windows_x64(),
+            &ring2,
+            &slots,
+            1_000_000_000,
+            true,
+            true,
+            None,
+            |new_prog, new_data, bkp| {
+                assert!(new_prog.join("stock/server.js").is_file());
+                assert!(new_data.join("chats/c1.jsonl").is_file());
+                assert!(bkp.join("data/chats/c1.jsonl").is_file());
+                Ok(())
+            },
+        );
+        assert!(res_ok2.succeeded);
+        assert!(res_ok2.auto_backup_rotated);
+        assert_eq!(env.build_number, 2);
+        assert_eq!(
+            fs::read(PathBuf::from(&env.program_root).join("stock/server.js")).unwrap(),
+            b"// clean build 2 server.js"
+        );
+        assert_eq!(
+            fs::read(PathBuf::from(&env.data_root).join("chats/c1.jsonl")).unwrap(),
+            b"{\"mes\":\"keep-me\"}\n"
+        );
+        let bkp_b1 = PathBuf::from(env.previous_slot.as_ref().unwrap());
+        assert!(bkp_b1.join("program/stock/server.js").is_file());
+
+        // 3. Consecutive update to build #3 rotates out grand-previous backup-before-b2
+        let mut m3 = env_b2.manifest.clone();
+        m3.build_number = 3;
+        let signed_b3 = sign_manifest_with_secret_b64(&m3, &kp2.secret_key_base64).unwrap();
+        let res_ok3 = execute_st_update_transaction(
+            &mut env,
+            &signed_b3,
+            &zip_b2,
+            &TargetSpec::windows_x64(),
+            &ring2,
+            &slots,
+            1_000_000_000,
+            true,
+            false,
+            None,
+            |_, _, _| Ok(()),
+        );
+        assert!(res_ok3.succeeded);
+        assert_eq!(env.build_number, 3);
+        assert!(
+            !bkp_b1.exists(),
+            "grand-previous auto-backup must be rotated out"
+        );
+        assert!(PathBuf::from(env.previous_slot.as_ref().unwrap()).exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
