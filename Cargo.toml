@@ -21,6 +21,9 @@ ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 base64 = "0.22"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+chacha20poly1305 = "0.10"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac", "simple"] }
+hmac = "0.12"
 
 [profile.release]
 lto = "thin"

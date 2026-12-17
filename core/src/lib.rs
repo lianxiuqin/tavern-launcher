@@ -1,9 +1,12 @@
 #[cfg(target_os = "android")]
 pub mod android_proc;
+pub mod backup;
 pub mod bundle;
 pub mod error;
 pub mod ffi;
+pub mod files_diag;
 pub mod manifest;
+pub mod pairing;
 pub mod path_guard;
 pub mod signing;
 pub mod state;
@@ -673,5 +676,565 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // === S08 Tests: Restricted file management, program diff, migration, redacted diagnostics ===
+
+    #[test]
+    fn s08_file_guards_program_diff_migration_and_redacted_diagnostics() {
+        use crate::files_diag::{
+            build_delete_warning, copy_and_verify_directory, detect_program_modifications,
+            safe_write_managed_file, DiagnosticEntry, DiagnosticRingBuffer,
+        };
+
+        let dir = temp_test_dir("s08-files");
+        let mut env = make_env("env-s08", "文件测试", &dir, 28701);
+        let prog = PathBuf::from(&env.program_root);
+        fs::create_dir_all(&prog).unwrap();
+
+        // Must fail without disclaimer
+        assert_eq!(
+            safe_write_managed_file(&env, &prog, "config.yaml", b"port: 28701", false)
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+
+        // Must fail while Running / Starting / Stopping
+        for busy in [
+            EnvLifecycleState::Starting,
+            EnvLifecycleState::Running,
+            EnvLifecycleState::Stopping,
+        ] {
+            env.state = busy;
+            assert_eq!(
+                safe_write_managed_file(&env, &prog, "config.yaml", b"port: 28701", true)
+                    .unwrap_err()
+                    .code,
+                ErrorCode::EnvNotStopped
+            );
+        }
+
+        // Stopped + disclaimer acknowledged -> succeeds
+        env.state = EnvLifecycleState::Stopped;
+        let item = safe_write_managed_file(&env, &prog, "config.yaml", b"port: 28701\n", true)
+            .expect("write while stopped");
+        assert_eq!(item.relative_path, "config.yaml");
+
+        // Traversal blocked even when stopped
+        assert_eq!(
+            safe_write_managed_file(&env, &prog, "../outside.txt", b"bad", true)
+                .unwrap_err()
+                .code,
+            ErrorCode::PathTraversal
+        );
+
+        // Program modification detection
+        let mut baseline = BTreeMap::new();
+        baseline.insert("config.yaml".to_string(), item.sha256.clone());
+        baseline.insert("removed.js".to_string(), "00".repeat(32));
+        fs::write(prog.join("config.yaml"), b"port: 28701\n# edited\n").unwrap();
+        fs::write(prog.join("added.js"), b"// local tweak").unwrap();
+        let diff = detect_program_modifications(&prog, &baseline).unwrap();
+        assert_eq!(diff.added, vec!["added.js"]);
+        assert_eq!(diff.modified, vec!["config.yaml"]);
+        assert_eq!(diff.deleted, vec!["removed.js"]);
+
+        // Safe directory migration preserves original & copies verified files
+        let migrated = dir.join("migrated-program");
+        let count = copy_and_verify_directory(&prog, &migrated).unwrap();
+        assert_eq!(count, 2);
+        assert!(prog.join("config.yaml").is_file());
+        assert!(migrated.join("config.yaml").is_file());
+
+        // Delete warning reminds backup
+        let warn = build_delete_warning("文件测试", std::slice::from_ref(&prog));
+        assert!(warn.backup_reminder.contains("备份"));
+        assert!(warn.preserves_unlisted_user_data);
+
+        // Bounded ring buffer + synthetic secret scrubbing + manual export
+        let mut ring = DiagnosticRingBuffer::new(3);
+        for i in 0..5 {
+            ring.push(DiagnosticEntry {
+                utc: format!("2026-12-17T08:00:0{i}Z"),
+                launcher_version: "0.1.0-dev".into(),
+                env_id: Some("env-s08".into()),
+                stage: "test".into(),
+                error_code: None,
+                message: format!(
+                    "msg-{i} key=SYNTHETIC_SECRET_99999 token=sk-abc123456 path=C:\\Users\\alice\\data"
+                ),
+            });
+        }
+        let diag_file = dir.join("diag.json");
+        let exported = ring.export_to_file(&diag_file).unwrap();
+        assert_eq!(exported.entry_count, 3);
+        assert!(!exported.auto_upload);
+        let raw_diag = fs::read_to_string(&diag_file).unwrap();
+        assert!(!raw_diag.contains("SYNTHETIC_SECRET_99999"));
+        assert!(!raw_diag.contains("sk-abc123456"));
+        assert!(!raw_diag.contains("alice"));
+        assert!(raw_diag.contains("<USER>"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // === S09 Tests: Cross-platform backup & restore, AEAD encryption, secret exclusion ===
+
+    #[test]
+    fn s09_cross_platform_backup_restore_encryption_and_secret_rules() {
+        use crate::backup::{export_manual_backup, restore_backup, BackupExportOptions};
+
+        let dir = temp_test_dir("s09-backup");
+        let src_env = make_env("src", "源环境", &dir, 28801);
+        let src_data = PathBuf::from(&src_env.data_root);
+        let src_prog = PathBuf::from(&src_env.program_root);
+        fs::create_dir_all(src_data.join("default-user/chats/Hero")).unwrap();
+        fs::create_dir_all(src_prog.join("stock/public/scripts/extensions/third-party/my-ext"))
+            .unwrap();
+        fs::create_dir_all(src_prog.join("stock/plugins")).unwrap();
+
+        let chat_bytes = b"{\"name\":\"Hero\"}\n{\"mes\":\"hello cross platform\"}\n";
+        fs::write(
+            src_data.join("default-user/chats/Hero/c1.jsonl"),
+            chat_bytes,
+        )
+        .unwrap();
+        fs::write(
+            src_data.join("secrets.json"),
+            b"{\"api_key\":\"sk-live-secret\"}",
+        )
+        .unwrap();
+        fs::write(
+            src_data.join("device-keypair.json"),
+            b"{\"secret_key\":\"NEVER\"}",
+        )
+        .unwrap();
+        fs::write(
+            src_prog.join("config.yaml"),
+            b"port: 28801\n# path C:\\Users\\bob\\st\n",
+        )
+        .unwrap();
+        fs::write(
+            src_prog.join("stock/public/scripts/extensions/third-party/my-ext/index.js"),
+            b"console.log('ext');",
+        )
+        .unwrap();
+        fs::write(src_prog.join("stock/plugins/native.dll"), b"MZ-win-binary").unwrap();
+        fs::write(
+            src_prog.join("stock/plugins/helper.js"),
+            b"export const ok = 1;",
+        )
+        .unwrap();
+
+        // 1. Default encrypted export (excludes secrets & pairing keys & native .dll; redacts text)
+        let bkp_enc = dir.join("win-to-android.tlbkp");
+        let mf = export_manual_backup(
+            &src_env,
+            TargetPlatform::Windows,
+            &bkp_enc,
+            &BackupExportOptions {
+                include_secrets: false,
+                redact_text_configs: true,
+                passphrase: Some("Correct-Horse-42".into()),
+            },
+        )
+        .unwrap();
+        assert!(mf.encrypted);
+        assert!(!mf.include_secrets);
+        assert!(mf
+            .excluded_items
+            .iter()
+            .any(|e| e.relative_path.contains("secrets.json")));
+        assert!(mf
+            .excluded_items
+            .iter()
+            .any(|e| e.relative_path.contains("device-keypair.json")));
+        assert!(mf
+            .excluded_items
+            .iter()
+            .any(|e| e.relative_path.contains("native.dll")));
+
+        // 2. Restore Windows -> Android: test negative guards first
+        let mut dst_env = make_env("dst-and", "手机环境", &dir, 28802);
+        fs::create_dir_all(&dst_env.data_root).unwrap();
+        fs::write(PathBuf::from(&dst_env.data_root).join("old.txt"), b"old").unwrap();
+
+        // Running target rejected
+        dst_env.state = EnvLifecycleState::Running;
+        assert_eq!(
+            restore_backup(
+                &dst_env,
+                TargetPlatform::Android,
+                &bkp_enc,
+                Some("Correct-Horse-42"),
+                true,
+                100_000_000
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::EnvNotStopped
+        );
+        dst_env.state = EnvLifecycleState::Stopped;
+
+        // Missing overwrite confirmation rejected
+        assert_eq!(
+            restore_backup(
+                &dst_env,
+                TargetPlatform::Android,
+                &bkp_enc,
+                Some("Correct-Horse-42"),
+                false,
+                100_000_000
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::PermissionDenied
+        );
+
+        // Wrong passphrase & missing passphrase rejected
+        assert_eq!(
+            restore_backup(
+                &dst_env,
+                TargetPlatform::Android,
+                &bkp_enc,
+                Some("Wrong-Pass"),
+                true,
+                100_000_000
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::SignatureInvalid
+        );
+        assert_eq!(
+            restore_backup(
+                &dst_env,
+                TargetPlatform::Android,
+                &bkp_enc,
+                None,
+                true,
+                100_000_000
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::SignatureInvalid
+        );
+
+        // Insufficient space rejected
+        assert_eq!(
+            restore_backup(
+                &dst_env,
+                TargetPlatform::Android,
+                &bkp_enc,
+                Some("Correct-Horse-42"),
+                true,
+                1024
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::InsufficientSpace
+        );
+
+        // 3. Valid Windows -> Android restore succeeds, preserves old copy, verifies chat & plugin & redaction
+        let rep = restore_backup(
+            &dst_env,
+            TargetPlatform::Android,
+            &bkp_enc,
+            Some("Correct-Horse-42"),
+            true,
+            100_000_000,
+        )
+        .unwrap();
+        assert_eq!(rep.source_platform, TargetPlatform::Windows);
+        assert_eq!(rep.target_platform, TargetPlatform::Android);
+        assert!(rep.verified_hashes_matched);
+        assert!(rep.previous_backup_preserved_at.is_some());
+        assert_eq!(
+            fs::read(PathBuf::from(&dst_env.data_root).join("default-user/chats/Hero/c1.jsonl"))
+                .unwrap(),
+            chat_bytes
+        );
+        assert!(!PathBuf::from(&dst_env.data_root)
+            .join("secrets.json")
+            .exists());
+        assert!(!PathBuf::from(&dst_env.data_root)
+            .join("device-keypair.json")
+            .exists());
+        assert!(PathBuf::from(&dst_env.program_root)
+            .join("stock/public/scripts/extensions/third-party/my-ext/index.js")
+            .is_file());
+        assert!(PathBuf::from(&dst_env.program_root)
+            .join("stock/plugins/helper.js")
+            .is_file());
+        assert!(!PathBuf::from(&dst_env.program_root)
+            .join("stock/plugins/native.dll")
+            .exists());
+        let restored_cfg =
+            fs::read_to_string(PathBuf::from(&dst_env.program_root).join("config.yaml")).unwrap();
+        assert!(!restored_cfg.contains("bob"));
+
+        // 4. Reverse direction Android -> Windows with opt-in secrets (still excludes pairing key!)
+        let bkp_plain = dir.join("android-to-win.tlbkp");
+        let mf_with_sec = export_manual_backup(
+            &src_env,
+            TargetPlatform::Android,
+            &bkp_plain,
+            &BackupExportOptions {
+                include_secrets: true,
+                redact_text_configs: false,
+                passphrase: None,
+            },
+        )
+        .unwrap();
+        assert!(mf_with_sec.include_secrets);
+        assert!(mf_with_sec
+            .entries
+            .iter()
+            .any(|e| e.archive_path.contains("secrets.json")));
+        assert!(mf_with_sec
+            .excluded_items
+            .iter()
+            .any(|e| e.relative_path.contains("device-keypair.json")));
+
+        let dst_win = make_env("dst-win", "恢复桌面", &dir, 28803);
+        let rep_rev = restore_backup(
+            &dst_win,
+            TargetPlatform::Windows,
+            &bkp_plain,
+            None,
+            true,
+            100_000_000,
+        )
+        .unwrap();
+        assert_eq!(rep_rev.source_platform, TargetPlatform::Android);
+        assert_eq!(rep_rev.target_platform, TargetPlatform::Windows);
+        assert!(PathBuf::from(&dst_win.data_root)
+            .join("secrets.json")
+            .is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // === S10 & S11 Tests: Pairing, Challenge-Response, Multi-Host Identity, Permissions & Revocation ===
+
+    #[test]
+    fn s10_s11_pairing_challenge_permissions_share_toggle_and_revocation() {
+        use crate::pairing::{
+            create_pairing_claim, sign_auth_challenge, verify_host_identity_pin, HostIdentity,
+            PairingManager, RemoteAction, SavedDesktopHost,
+        };
+
+        // Two PCs with identical display name have distinct cryptographic identities
+        let host_a = HostIdentity::generate("我的电脑");
+        let host_b = HostIdentity::generate("我的电脑");
+        assert_ne!(host_a.host_id, host_b.host_id);
+        assert_ne!(host_a.public_key_base64, host_b.public_key_base64);
+
+        let saved_a = SavedDesktopHost {
+            host_id: host_a.host_id.clone(),
+            host_name: host_a.host_name.clone(),
+            pinned_public_key_base64: host_a.public_key_base64.clone(),
+            last_known_addr: "192.168.1.10:29000".into(),
+        };
+        assert!(
+            verify_host_identity_pin(&saved_a, &host_a.host_id, &host_a.public_key_base64).is_ok()
+        );
+        assert_eq!(
+            verify_host_identity_pin(&saved_a, &host_b.host_id, &host_b.public_key_base64)
+                .unwrap_err()
+                .code,
+            ErrorCode::HostIdentityChanged
+        );
+
+        let mut mgr = PairingManager::new(host_a);
+        let now = 1_700_000_000u64;
+
+        // Expired invite rejected
+        let exp_inv = mgr.create_invitation("192.168.1.10:29000", now, 60);
+        let std_kp = generate_ed25519_keypair("phone-std");
+        let exp_claim =
+            create_pairing_claim(&exp_inv, "phone-std", "普通手机", &std_kp.secret_key_base64)
+                .unwrap();
+        assert_eq!(
+            mgr.confirm_pairing(&exp_claim, false, BTreeSet::new(), now + 120)
+                .unwrap_err()
+                .code,
+            ErrorCode::PairingInviteExpired
+        );
+
+        // Pair Standard phone (grant_admin=false by default) with initial access to env-a
+        let inv1 = mgr.create_invitation("192.168.1.10:29000", now, 120);
+        let claim1 =
+            create_pairing_claim(&inv1, "phone-std", "普通手机", &std_kp.secret_key_base64)
+                .unwrap();
+        let mut init_envs = BTreeSet::new();
+        init_envs.insert("env-a".to_string());
+        mgr.confirm_pairing(&claim1, false, init_envs, now + 5)
+            .unwrap();
+
+        // Re-using the same one-time invite fails
+        assert_eq!(
+            mgr.confirm_pairing(&claim1, false, BTreeSet::new(), now + 10)
+                .unwrap_err()
+                .code,
+            ErrorCode::PairingInviteUsed
+        );
+
+        // Pair Admin phone
+        let inv2 = mgr.create_invitation("192.168.1.10:29000", now, 120);
+        let adm_kp = generate_ed25519_keypair("phone-admin");
+        let claim2 =
+            create_pairing_claim(&inv2, "phone-admin", "管理手机", &adm_kp.secret_key_base64)
+                .unwrap();
+        mgr.confirm_pairing(&claim2, true, BTreeSet::new(), now + 10)
+            .unwrap();
+
+        // Challenge-response auth for both devices + replay rejection
+        let ch_std = mgr.issue_challenge("phone-std", now + 20, 60).unwrap();
+        let resp_std = sign_auth_challenge(&ch_std, &std_kp.secret_key_base64).unwrap();
+        let sess_std = mgr.verify_challenge(&resp_std, now + 25, 3600).unwrap();
+        assert_eq!(
+            mgr.verify_challenge(&resp_std, now + 26, 3600)
+                .unwrap_err()
+                .code,
+            ErrorCode::ChallengeReused
+        );
+
+        let ch_adm = mgr.issue_challenge("phone-admin", now + 20, 60).unwrap();
+        let resp_adm = sign_auth_challenge(&ch_adm, &adm_kp.secret_key_base64).unwrap();
+        let sess_adm = mgr.verify_challenge(&resp_adm, now + 25, 3600).unwrap();
+
+        // Standard device permission matrix
+        assert!(mgr
+            .authorize(
+                &sess_std.session_token,
+                RemoteAction::EnterTavern,
+                Some("env-a"),
+                true,
+                now + 30
+            )
+            .is_ok());
+        assert_eq!(
+            mgr.authorize(
+                &sess_std.session_token,
+                RemoteAction::EnterTavern,
+                Some("env-b"),
+                true,
+                now + 30
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            mgr.authorize(
+                &sess_std.session_token,
+                RemoteAction::StartStopEnvironment,
+                Some("env-a"),
+                true,
+                now + 30
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::PermissionDenied
+        );
+
+        // Grant env-b without re-pairing, then revoke env-a immediately (env-b stays active)
+        mgr.grant_env_access("phone-std", "env-b").unwrap();
+        assert!(mgr
+            .authorize(
+                &sess_std.session_token,
+                RemoteAction::EnterTavern,
+                Some("env-b"),
+                true,
+                now + 31
+            )
+            .is_ok());
+        mgr.revoke_env_access("phone-std", "env-a").unwrap();
+        assert_eq!(
+            mgr.authorize(
+                &sess_std.session_token,
+                RemoteAction::EnterTavern,
+                Some("env-a"),
+                true,
+                now + 32
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::PermissionDenied
+        );
+        assert!(mgr
+            .authorize(
+                &sess_std.session_token,
+                RemoteAction::EnterTavern,
+                Some("env-b"),
+                true,
+                now + 32
+            )
+            .is_ok());
+
+        // Disabling LAN share blocks remote access immediately while retaining allowlist for restore preview
+        assert_eq!(
+            mgr.authorize(
+                &sess_std.session_token,
+                RemoteAction::EnterTavern,
+                Some("env-b"),
+                false,
+                now + 33
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::LanSharingDisabled
+        );
+        let preview = mgr.preview_restored_devices_for_env("env-b");
+        assert!(preview.iter().any(|s| s.contains("普通手机")));
+        assert!(preview.iter().any(|s| s.contains("管理手机")));
+
+        // Admin manages even unshared environments & high-impact actions require initiator confirmation
+        assert!(mgr
+            .authorize(
+                &sess_adm.session_token,
+                RemoteAction::StartStopEnvironment,
+                Some("env-c"),
+                false,
+                now + 35
+            )
+            .is_ok());
+        assert!(RemoteAction::DeleteEnvironment.requires_initiator_confirmation());
+        assert!(RemoteAction::OverwriteRestore.requires_initiator_confirmation());
+        assert!(RemoteAction::GrantAdminRole.requires_initiator_confirmation());
+        assert!(RemoteAction::GlobalExit.requires_initiator_confirmation());
+        assert!(!RemoteAction::ViewEnvironment.requires_initiator_confirmation());
+
+        // Unpairing/revoking standard phone drops its sessions immediately without affecting admin
+        let dropped = mgr.unpair_device("phone-std").unwrap();
+        assert_eq!(dropped, 1);
+        assert_eq!(
+            mgr.authorize(
+                &sess_std.session_token,
+                RemoteAction::EnterTavern,
+                Some("env-b"),
+                true,
+                now + 40
+            )
+            .unwrap_err()
+            .code,
+            ErrorCode::DeviceNotPaired
+        );
+        assert_eq!(
+            mgr.issue_challenge("phone-std", now + 40, 60)
+                .unwrap_err()
+                .code,
+            ErrorCode::DeviceRevoked
+        );
+        assert!(mgr
+            .authorize(
+                &sess_adm.session_token,
+                RemoteAction::ViewAdminLogs,
+                None,
+                false,
+                now + 40
+            )
+            .is_ok());
     }
 }

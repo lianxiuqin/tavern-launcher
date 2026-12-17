@@ -44,6 +44,15 @@ pub enum ErrorCode {
     StateCorrupted,
     EnvironmentNotFound,
     InvalidStateTransition,
+    PairingInviteExpired,
+    PairingInviteUsed,
+    HostIdentityChanged,
+    DeviceNotPaired,
+    DeviceRevoked,
+    ChallengeExpired,
+    ChallengeReused,
+    PermissionDenied,
+    LanSharingDisabled,
 }
 
 impl ErrorCode {
@@ -88,6 +97,15 @@ impl ErrorCode {
             Self::StateCorrupted => "error.state.corrupted",
             Self::EnvironmentNotFound => "error.env.not_found",
             Self::InvalidStateTransition => "error.state.invalid_transition",
+            Self::PairingInviteExpired => "error.pairing.invite_expired",
+            Self::PairingInviteUsed => "error.pairing.invite_used",
+            Self::HostIdentityChanged => "error.pairing.host_identity_changed",
+            Self::DeviceNotPaired => "error.pairing.device_not_paired",
+            Self::DeviceRevoked => "error.pairing.device_revoked",
+            Self::ChallengeExpired => "error.auth.challenge_expired",
+            Self::ChallengeReused => "error.auth.challenge_reused",
+            Self::PermissionDenied => "error.auth.permission_denied",
+            Self::LanSharingDisabled => "error.lan.sharing_disabled",
         }
     }
 }
