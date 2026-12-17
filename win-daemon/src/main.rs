@@ -13,7 +13,7 @@ mod win_proc;
 
 #[cfg(windows)]
 mod app {
-    use std::collections::{BTreeSet, HashMap};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::env;
     use std::fs;
     use std::net::{TcpListener, TcpStream};
@@ -29,16 +29,27 @@ mod app {
     use serde::{Deserialize, Serialize};
     use sha2::{Digest, Sha256};
 
+    use tavern_core::backup::{export_manual_backup, restore_backup, BackupExportOptions};
     use tavern_core::error::{ApiResponse, CoreError, ErrorCode};
-    use tavern_core::manifest::SUPPORTED_ST_VERSION;
+    use tavern_core::files_diag::{
+        build_delete_warning, safe_write_managed_file, DiagnosticEntry, DiagnosticRingBuffer,
+        DEFAULT_DIAGNOSTIC_MAX_ENTRIES,
+    };
+    use tavern_core::manifest::{
+        TargetArch, TargetPlatform, TargetSpec, FIXED_NODE_VERSION, SUPPORTED_ST_VERSION,
+    };
     use tavern_core::pairing::{
         ChallengeResponse, HostIdentity, PairingClaim, PairingManager, RemoteAction,
         PAIRING_PROTOCOL_VERSION,
     };
+    use tavern_core::signing::{SignedBundleEnvelope, TrustedKeyRing};
     use tavern_core::state::{
         DeviceRole, EnvLifecycleState, EnvironmentRecord, FailureRecord, OperationArbiter,
         OperationKind, OperationOutcome, OperationRequest, RuntimeEvidence, StateDocument,
         StateStore,
+    };
+    use tavern_core::update::{
+        evaluate_st_update_preflight, execute_st_update_transaction, UpdateFaultPoint,
     };
 
     use crate::ipc::{
@@ -103,11 +114,28 @@ mod app {
         lan_addr: Mutex<Option<String>>,
         children: Mutex<HashMap<String, ManagedChild>>,
         faults: Mutex<Vec<FaultEvent>>,
+        diagnostics: Mutex<DiagnosticRingBuffer>,
         takeover: Mutex<TakeoverReport>,
         exit_requested: AtomicBool,
     }
 
     impl DaemonCtx {
+        fn log_diag(
+            &self,
+            env_id: Option<&str>,
+            stage: &str,
+            error_code: Option<ErrorCode>,
+            message: impl Into<String>,
+        ) {
+            self.diagnostics.lock().unwrap().push(DiagnosticEntry {
+                utc: now_unix().to_string(),
+                launcher_version: env!("CARGO_PKG_VERSION").to_string(),
+                env_id: env_id.map(str::to_string),
+                stage: stage.to_string(),
+                error_code,
+                message: message.into(),
+            });
+        }
         fn persist(&self, req_id: &str) {
             let snap = self.arbiter.snapshot();
             let _ = self.store.save_atomic(&snap, req_id);
@@ -252,6 +280,81 @@ mod app {
     #[derive(Deserialize)]
     struct ChallengeReq {
         device_id: String,
+    }
+
+    #[derive(Deserialize)]
+    struct WriteFileReq {
+        relative_path: String,
+        content: String,
+        #[serde(default)]
+        disclaimer_acknowledged: bool,
+    }
+
+    #[derive(Deserialize)]
+    struct DiagExportReq {
+        out_path: String,
+    }
+
+    #[derive(Deserialize)]
+    struct DiagRecordReq {
+        #[serde(default)]
+        env_id: Option<String>,
+        stage: String,
+        message: String,
+    }
+
+    #[derive(Deserialize)]
+    struct BackupExportReq {
+        out_file: String,
+        #[serde(default)]
+        include_secrets: bool,
+        #[serde(default)]
+        redact_text_configs: bool,
+        #[serde(default)]
+        passphrase: Option<String>,
+        #[serde(default)]
+        source_platform: Option<TargetPlatform>,
+    }
+
+    #[derive(Deserialize)]
+    struct BackupRestoreReq {
+        backup_file: String,
+        #[serde(default)]
+        target_platform: Option<TargetPlatform>,
+        #[serde(default)]
+        passphrase: Option<String>,
+        #[serde(default)]
+        overwrite_confirmed: bool,
+        #[serde(default)]
+        available_disk_bytes: Option<u64>,
+    }
+
+    #[derive(Deserialize)]
+    struct UpdatePreflightReq {
+        envelope: SignedBundleEnvelope,
+        key_id: String,
+        public_key_base64: String,
+        #[serde(default)]
+        baseline_hashes: BTreeMap<String, String>,
+        #[serde(default)]
+        available_disk_bytes: Option<u64>,
+    }
+
+    #[derive(Deserialize)]
+    struct UpdateExecuteReq {
+        envelope: SignedBundleEnvelope,
+        archive_path: String,
+        key_id: String,
+        public_key_base64: String,
+        slots_root: String,
+        #[serde(default)]
+        available_disk_bytes: Option<u64>,
+        #[serde(default)]
+        local_edits_confirmed: bool,
+        #[serde(default)]
+        has_local_edits: bool,
+        #[serde(default)]
+        fault: Option<String>,
     }
 
     fn now_unix() -> u64 {
@@ -1158,6 +1261,308 @@ mod app {
                     Err(e) => json_err(400, "Bad Request", e),
                 }
             }
+            ("POST", ["api", "v1", "environments", env_id, "files", "write"]) => {
+                let parsed: WriteFileReq =
+                    match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return json_err(
+                                400,
+                                "Bad Request",
+                                CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                            )
+                        }
+                    };
+                let snap = ctx.arbiter.snapshot();
+                let Some(env_rec) = snap.environments.get(*env_id) else {
+                    return json_err(
+                        404,
+                        "Not Found",
+                        CoreError::new(ErrorCode::EnvironmentNotFound, "环境不存在"),
+                    );
+                };
+                match safe_write_managed_file(
+                    env_rec,
+                    Path::new(&env_rec.data_root),
+                    &parsed.relative_path,
+                    parsed.content.as_bytes(),
+                    parsed.disclaimer_acknowledged,
+                ) {
+                    Ok(item) => {
+                        ctx.log_diag(
+                            Some(env_id),
+                            "files_write",
+                            None,
+                            format!("已安全写入受管文件: {}", item.relative_path),
+                        );
+                        json_ok(item)
+                    }
+                    Err(e) => {
+                        ctx.log_diag(Some(env_id), "files_write", Some(e.code), e.message.clone());
+                        json_err(400, "Bad Request", e)
+                    }
+                }
+            }
+            ("GET", ["api", "v1", "environments", env_id, "delete-preview"]) => {
+                let snap = ctx.arbiter.snapshot();
+                let Some(env_rec) = snap.environments.get(*env_id) else {
+                    return json_err(
+                        404,
+                        "Not Found",
+                        CoreError::new(ErrorCode::EnvironmentNotFound, "环境不存在"),
+                    );
+                };
+                let preview = build_delete_warning(
+                    &env_rec.display_name,
+                    &[
+                        PathBuf::from(&env_rec.program_root),
+                        PathBuf::from(&env_rec.data_root),
+                    ],
+                );
+                json_ok(preview)
+            }
+            ("GET", ["api", "v1", "diagnostics", "preview"]) => {
+                let bundle = ctx.diagnostics.lock().unwrap().preview_redacted_export();
+                json_ok(bundle)
+            }
+            ("POST", ["api", "v1", "diagnostics", "record"]) => {
+                let parsed: DiagRecordReq =
+                    match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return json_err(
+                                400,
+                                "Bad Request",
+                                CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                            )
+                        }
+                    };
+                ctx.log_diag(
+                    parsed.env_id.as_deref(),
+                    &parsed.stage,
+                    None,
+                    parsed.message,
+                );
+                json_ok(serde_json::json!({ "recorded": true, "redacted": true }))
+            }
+            ("POST", ["api", "v1", "diagnostics", "export"]) => {
+                let parsed: DiagExportReq =
+                    match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return json_err(
+                                400,
+                                "Bad Request",
+                                CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                            )
+                        }
+                    };
+                match ctx
+                    .diagnostics
+                    .lock()
+                    .unwrap()
+                    .export_to_file(Path::new(&parsed.out_path))
+                {
+                    Ok(bundle) => json_ok(bundle),
+                    Err(e) => json_err(500, "Internal Server Error", e),
+                }
+            }
+            ("POST", ["api", "v1", "environments", env_id, "backup", "export"]) => {
+                let parsed: BackupExportReq =
+                    match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return json_err(
+                                400,
+                                "Bad Request",
+                                CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                            )
+                        }
+                    };
+                let snap = ctx.arbiter.snapshot();
+                let Some(env_rec) = snap.environments.get(*env_id) else {
+                    return json_err(
+                        404,
+                        "Not Found",
+                        CoreError::new(ErrorCode::EnvironmentNotFound, "环境不存在"),
+                    );
+                };
+                let opts = BackupExportOptions {
+                    include_secrets: parsed.include_secrets,
+                    redact_text_configs: parsed.redact_text_configs,
+                    passphrase: parsed.passphrase,
+                };
+                match export_manual_backup(
+                    env_rec,
+                    parsed.source_platform.unwrap_or(TargetPlatform::Windows),
+                    Path::new(&parsed.out_file),
+                    &opts,
+                ) {
+                    Ok(mf) => json_ok(mf),
+                    Err(e) => json_err(400, "Bad Request", e),
+                }
+            }
+            ("POST", ["api", "v1", "environments", env_id, "backup", "restore"]) => {
+                let parsed: BackupRestoreReq =
+                    match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return json_err(
+                                400,
+                                "Bad Request",
+                                CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                            )
+                        }
+                    };
+                let snap = ctx.arbiter.snapshot();
+                let Some(env_rec) = snap.environments.get(*env_id) else {
+                    return json_err(
+                        404,
+                        "Not Found",
+                        CoreError::new(ErrorCode::EnvironmentNotFound, "环境不存在"),
+                    );
+                };
+                match restore_backup(
+                    env_rec,
+                    parsed.target_platform.unwrap_or(TargetPlatform::Windows),
+                    Path::new(&parsed.backup_file),
+                    parsed.passphrase.as_deref(),
+                    parsed.overwrite_confirmed,
+                    parsed
+                        .available_disk_bytes
+                        .unwrap_or(10 * 1024 * 1024 * 1024),
+                ) {
+                    Ok(rep) => json_ok(rep),
+                    Err(e) => json_err(400, "Bad Request", e),
+                }
+            }
+            ("POST", ["api", "v1", "environments", env_id, "update", "preflight"]) => {
+                let parsed: UpdatePreflightReq =
+                    match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return json_err(
+                                400,
+                                "Bad Request",
+                                CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                            )
+                        }
+                    };
+                let snap = ctx.arbiter.snapshot();
+                let Some(env_rec) = snap.environments.get(*env_id) else {
+                    return json_err(
+                        404,
+                        "Not Found",
+                        CoreError::new(ErrorCode::EnvironmentNotFound, "环境不存在"),
+                    );
+                };
+                let mut ring = TrustedKeyRing::new();
+                ring.insert_base64(&parsed.key_id, &parsed.public_key_base64);
+                let expected = TargetSpec {
+                    platform: TargetPlatform::Windows,
+                    arch: TargetArch::X64,
+                    node_version: FIXED_NODE_VERSION.to_string(),
+                };
+                match evaluate_st_update_preflight(
+                    env_rec,
+                    &parsed.envelope,
+                    &expected,
+                    &ring,
+                    &parsed.baseline_hashes,
+                    parsed
+                        .available_disk_bytes
+                        .unwrap_or(10 * 1024 * 1024 * 1024),
+                ) {
+                    Ok(rep) => json_ok(rep),
+                    Err(e) => json_err(400, "Bad Request", e),
+                }
+            }
+            ("POST", ["api", "v1", "environments", env_id, "update", "execute"]) => {
+                let parsed: UpdateExecuteReq =
+                    match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return json_err(
+                                400,
+                                "Bad Request",
+                                CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                            )
+                        }
+                    };
+                let snap = ctx.arbiter.snapshot();
+                let Some(mut env_rec) = snap.environments.get(*env_id).cloned() else {
+                    return json_err(
+                        404,
+                        "Not Found",
+                        CoreError::new(ErrorCode::EnvironmentNotFound, "环境不存在"),
+                    );
+                };
+                let mut ring = TrustedKeyRing::new();
+                ring.insert_base64(&parsed.key_id, &parsed.public_key_base64);
+                let expected = TargetSpec {
+                    platform: TargetPlatform::Windows,
+                    arch: TargetArch::X64,
+                    node_version: FIXED_NODE_VERSION.to_string(),
+                };
+                let fault = match parsed.fault.as_deref() {
+                    Some("backup") => Some(UpdateFaultPoint::FailDuringBackup),
+                    Some("extract") => Some(UpdateFaultPoint::FailDuringExtract),
+                    Some("copy_data") => Some(UpdateFaultPoint::FailDuringCopyData),
+                    Some("auto_verify") => Some(UpdateFaultPoint::FailDuringAutoVerify),
+                    _ => None,
+                };
+                let res = execute_st_update_transaction(
+                    &mut env_rec,
+                    &parsed.envelope,
+                    Path::new(&parsed.archive_path),
+                    &expected,
+                    &ring,
+                    Path::new(&parsed.slots_root),
+                    parsed
+                        .available_disk_bytes
+                        .unwrap_or(10 * 1024 * 1024 * 1024),
+                    parsed.local_edits_confirmed,
+                    parsed.has_local_edits,
+                    fault,
+                    |new_prog, new_data, bkp_dir| {
+                        let srv = new_prog.join("stock/server.js");
+                        let srv_alt = new_prog.join("server.js");
+                        if !srv.is_file() && !srv_alt.is_file() {
+                            return Err(CoreError::new(
+                                ErrorCode::MissingConfig,
+                                "新版整包缺少 server.js",
+                            ));
+                        }
+                        if !new_data.is_dir() || !bkp_dir.is_dir() {
+                            return Err(CoreError::new(
+                                ErrorCode::IoError,
+                                "新版数据目录或更新前备份目录不完整",
+                            ));
+                        }
+                        Ok(())
+                    },
+                );
+                if res.succeeded {
+                    let req_id = format!("upd-commit-{}", random_hex(6));
+                    let _ = ctx.arbiter.execute(OperationRequest {
+                        request_id: req_id.clone(),
+                        target_env_id: Some((*env_id).to_string()),
+                        actor_id: "desktop".to_string(),
+                        kind: OperationKind::CommitSlotUpdate {
+                            program_root: env_rec.program_root,
+                            data_root: env_rec.data_root,
+                            current_slot: env_rec.current_slot,
+                            previous_slot: env_rec.previous_slot,
+                            build_number: env_rec.build_number,
+                        },
+                    });
+                    ctx.persist(&req_id);
+                    json_ok(res)
+                } else {
+                    // Never auto-rollback or mutate state pointer on failure!
+                    json_ok(res)
+                }
+            }
             ("POST", ["api", "v1", "shutdown"]) => {
                 handle_shutdown(ctx, req.body.trim_start_matches('\u{feff}'))
             }
@@ -1394,12 +1799,12 @@ mod app {
                             return;
                         }
                     };
-                match ctx
-                    .pairing
-                    .lock()
-                    .unwrap()
-                    .verify_challenge(&parsed, now_unix(), 3600)
-                {
+                let ver_res =
+                    ctx.pairing
+                        .lock()
+                        .unwrap()
+                        .verify_challenge(&parsed, now_unix(), 3600);
+                match ver_res {
                     Ok(sess) => {
                         ctx.persist_pairing();
                         json_ok(sess)
@@ -1840,6 +2245,7 @@ mod app {
             lan_addr: Mutex::new(None),
             children: Mutex::new(HashMap::new()),
             faults: Mutex::new(existing_faults),
+            diagnostics: Mutex::new(DiagnosticRingBuffer::new(DEFAULT_DIAGNOSTIC_MAX_ENTRIES)),
             takeover: Mutex::new(TakeoverReport {
                 taken_over: Vec::new(),
                 marked_stopped: Vec::new(),

@@ -243,6 +243,13 @@ pub enum OperationKind {
     Stop,
     MarkStopped,
     BeginUpdate,
+    CommitSlotUpdate {
+        program_root: String,
+        data_root: String,
+        current_slot: Option<String>,
+        previous_slot: Option<String>,
+        build_number: u32,
+    },
     BeginRestore,
     Rename {
         new_name: String,
@@ -626,6 +633,39 @@ impl OperationArbiter {
                     request_id: req.request_id,
                     env_id: Some(env_id),
                     new_state: Some(EnvLifecycleState::Updating),
+                })
+            }
+            OperationKind::CommitSlotUpdate {
+                program_root,
+                data_root,
+                current_slot,
+                previous_slot,
+                build_number,
+            } => {
+                if env.state != EnvLifecycleState::Updating
+                    && env.state != EnvLifecycleState::Stopped
+                {
+                    return Err(CoreError::new(
+                        ErrorCode::ConflictOperation,
+                        format!(
+                            "仅 Updating/Stopped 状态可提交更新槽位，当前 {:?}",
+                            env.state
+                        ),
+                    ));
+                }
+                env.program_root = program_root;
+                env.data_root = data_root;
+                env.current_slot = current_slot;
+                env.previous_slot = previous_slot;
+                env.build_number = build_number;
+                env.state = EnvLifecycleState::Stopped;
+                env.last_reliable_state = EnvLifecycleState::Stopped;
+                env.task_stage = None;
+                env.last_failure = None;
+                Ok(OperationOutcome::Accepted {
+                    request_id: req.request_id,
+                    env_id: Some(env_id),
+                    new_state: Some(EnvLifecycleState::Stopped),
                 })
             }
             OperationKind::BeginRestore => {
