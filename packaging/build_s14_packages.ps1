@@ -66,7 +66,7 @@ $rtDir = Join-Path $ReplayRoot "runtime"
 $soCore = Join-Path $BuildDir "android-arm64\libtavern_core.so"
 if (-not (Test-Path -LiteralPath $soCore)) { throw "Missing libtavern_core.so at $soCore" }
 
-$apkWork = Join-Path $OutDir "apk-work-v$VersionCode"
+$apkWork = Join-Path $env:TEMP "tl-apk-work-v$VersionCode"
 if (Test-Path -LiteralPath $apkWork) { Remove-Item -Recurse -Force $apkWork }
 New-Item -ItemType Directory -Force -Path "$apkWork\classes" | Out-Null
 

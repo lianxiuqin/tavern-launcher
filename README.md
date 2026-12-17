@@ -16,7 +16,7 @@ Cross-platform desktop (Windows 11 x64) and mobile (Android 10+ ARM64) launcher 
 - `win-desktop/` — Windows desktop shell (`tavern-launcher.exe`: embedded shared `zh-CN` UI proxy with cross-origin rejection, default browser launcher, and native Win32 system tray).
 - `windows/` — Cross-platform CLI (`tavern-cli`) for manifest signing, bundle verification, keygen, and Android real-kernel process checks.
 - `android/` — Android ARM64 app shell (`NativeCore` JNI, Activity-decoupled `LocalTavernService` foreground service with single-instance switch coordination & Recents graceful shutdown, hardened `network_security_config.xml`, and `MainActivity` with strictly isolated management & SillyTavern WebViews).
-- `ui/` — Shared responsive Simplified Chinese (`zh-CN`) web UI (`index.html`, `app.css`, `app.js`, `i18n/zh-CN.json`) with follow-system light/dark themes.
+- `ui/` — Shared responsive Simplified Chinese (`zh-CN`) web UI (`index.html`, `app.css`, `app.js`, `art.js`, `i18n/zh-CN.json`) with offline pixel artwork and system, light and dark themes. Rebuild the desktop executable after editing assets. Android packages the same files under `assets/ui/`.
 - `packaging/` — Dual-platform build (`build.ps1`), ST 1.19.1 bundle packager (`pack_st_bundle.py`), Inno Setup 6 installer (`installer.iss`), S14 dual-platform packager (`build_s14_packages.ps1`), and S15 local release stager (`stage_release.ps1`).
 - `tests/` — Automated verification suites (`verify_s02.ps1`, `verify_s03.ps1`, `verify_s05.ps1`, `verify_s06.ps1`, `verify_s07.ps1`, `verify_s08_s09_s13.ps1`, `verify_s10_s11.ps1`, `verify_s12.ps1`, `verify_s14.ps1`).
 - `docs/` — Architecture, release registry (`RELEASE_REGISTRY.md`), stage specifications, and Chinese user guide (`USER_GUIDE_ZH_CN.md`).

@@ -40,10 +40,14 @@ mod desktop {
     const UI_INDEX_HTML: &str = include_str!("../../ui/index.html");
     const UI_APP_CSS: &str = include_str!("../../ui/app.css");
     const UI_APP_JS: &str = include_str!("../../ui/app.js");
+    const UI_ART_JS: &str = include_str!("../../ui/art.js");
     const UI_I18N_ZH: &str = include_str!("../../ui/i18n/zh-CN.json");
+    const UI_ICON_SVG: &str = include_str!("../../assets/icon/tavern-icon.svg");
+    const UI_FAVICON_ICO: &[u8] = include_bytes!("../../assets/icon/tavern-icon.ico");
 
     const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
     const CMD_OPEN_UI: usize = 1001;
+    const CMD_START_DAEMON: usize = 1003;
     const CMD_SHUTDOWN_ALL: usize = 1002;
 
     static UI_STATE: OnceLock<Arc<UiBridge>> = OnceLock::new();
@@ -61,6 +65,57 @@ mod desktop {
     }
 
     impl UiBridge {
+        fn ensure_daemon(&self) -> Result<(), String> {
+            use std::os::windows::process::CommandExt;
+            use std::process::Stdio;
+            if self.forward_to_daemon("GET", "/api/v1/health", "").0 == 200 {
+                return Ok(());
+            }
+            let exe = env::current_exe().map_err(|e| format!("无法获取启动器路径: {e}"))?;
+            let dir = exe
+                .parent()
+                .ok_or_else(|| "无法解析启动器安装目录".to_string())?;
+            let daemon_exe = dir.join("tavern-daemon.exe");
+            if !daemon_exe.is_file() {
+                return Err(format!("缺少后台程序: {}", daemon_exe.display()));
+            }
+            let node = {
+                let bundled = dir.join("runtime").join("node.exe");
+                if bundled.is_file() {
+                    bundled
+                } else {
+                    dir.join("node.exe")
+                }
+            };
+            if !node.is_file() {
+                return Err(format!("缺少内置 Node.js 24.24.0: {}", node.display()));
+            }
+            let mut child = std::process::Command::new(&daemon_exe)
+                .arg("--profile-dir")
+                .arg(&self.profile_dir)
+                .arg("--node-exe")
+                .arg(&node)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .map_err(|e| format!("无法启动管理后台: {e}"))?;
+            for _ in 0..80 {
+                thread::sleep(Duration::from_millis(100));
+                if self.forward_to_daemon("GET", "/api/v1/health", "").0 == 200 {
+                    return Ok(());
+                }
+                if let Ok(Some(status)) = child.try_wait() {
+                    if self.forward_to_daemon("GET", "/api/v1/health", "").0 == 200 {
+                        return Ok(());
+                    }
+                    return Err(format!("管理后台提前退出（退出码 {:?}）", status.code()));
+                }
+            }
+            Err("管理后台启动超时，请稍后重试。".to_string())
+        }
+
         fn read_endpoint(&self) -> Option<DaemonEndpoint> {
             let p = self.profile_dir.join("daemon-endpoint.json");
             let raw = fs::read_to_string(p).ok()?;
@@ -148,7 +203,7 @@ mod desktop {
         }
     }
 
-    fn write_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &str) {
+    fn write_http_bytes(stream: &mut TcpStream, status: u16, content_type: &str, bytes: &[u8]) {
         let reason = match status {
             200 => "OK",
             400 => "Bad Request",
@@ -157,13 +212,16 @@ mod desktop {
             503 => "Service Unavailable",
             _ => "Error",
         };
-        let bytes = body.as_bytes();
         let head = format!(
             "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
             bytes.len()
         );
         let _ = stream.write_all(head.as_bytes());
         let _ = stream.write_all(bytes);
+    }
+
+    fn write_http(stream: &mut TcpStream, status: u16, content_type: &str, body: &str) {
+        write_http_bytes(stream, status, content_type, body.as_bytes());
     }
 
     fn handle_ui_connection(bridge: &UiBridge, mut stream: TcpStream) {
@@ -228,12 +286,16 @@ mod desktop {
             ("GET", "/app.css") => {
                 write_http(&mut stream, 200, "text/css; charset=utf-8", UI_APP_CSS);
             }
-            ("GET", "/app.js") => {
+            ("GET", "/app.js" | "/art.js") => {
                 write_http(
                     &mut stream,
                     200,
                     "application/javascript; charset=utf-8",
-                    UI_APP_JS,
+                    if path == "/art.js" {
+                        UI_ART_JS
+                    } else {
+                        UI_APP_JS
+                    },
                 );
             }
             ("GET", "/i18n/zh-CN.json") => {
@@ -242,6 +304,59 @@ mod desktop {
                     200,
                     "application/json; charset=utf-8",
                     UI_I18N_ZH,
+                );
+            }
+            ("GET", "/icon.svg") => {
+                write_http(&mut stream, 200, "image/svg+xml", UI_ICON_SVG);
+            }
+            ("GET", "/favicon.ico") => {
+                write_http_bytes(&mut stream, 200, "image/x-icon", UI_FAVICON_ICO);
+            }
+            ("POST", "/ui/start-daemon") => match bridge.ensure_daemon() {
+                Ok(()) => write_http(
+                    &mut stream,
+                    200,
+                    "application/json; charset=utf-8",
+                    r#"{"ok":true,"data":{"started":true}}"#,
+                ),
+                Err(msg) => write_http(
+                    &mut stream,
+                    503,
+                    "application/json; charset=utf-8",
+                    &serde_json::json!({
+                        "ok": false,
+                        "error": { "code": "IO_ERROR", "message": msg }
+                    })
+                    .to_string(),
+                ),
+            },
+            ("POST", "/ui/select-bundle") if headers.contains_key("origin") => {
+                use windows_sys::Win32::UI::Controls::Dialogs::{
+                    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OPENFILENAMEW,
+                };
+                let filter: Vec<u16> = "ST 1.19.1 (*.zip)\0*.zip\0\0".encode_utf16().collect();
+                let mut buf = vec![0u16; 32768];
+                // SAFETY: both UTF-16 buffers outlive the synchronous Win32 dialog.
+                let path = unsafe {
+                    let mut dialog: OPENFILENAMEW = std::mem::zeroed();
+                    dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+                    dialog.lpstrFilter = filter.as_ptr();
+                    dialog.lpstrFile = buf.as_mut_ptr();
+                    dialog.nMaxFile = buf.len() as u32;
+                    dialog.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+                    if GetOpenFileNameW(&mut dialog) != 0 {
+                        String::from_utf16_lossy(
+                            &buf[..buf.iter().position(|v| *v == 0).unwrap_or(buf.len())],
+                        )
+                    } else {
+                        String::new()
+                    }
+                };
+                write_http(
+                    &mut stream,
+                    200,
+                    "application/json; charset=utf-8",
+                    &serde_json::json!({"ok":true,"data":path}).to_string(),
                 );
             }
             ("POST", "/ui/open-browser") => {
@@ -288,8 +403,10 @@ mod desktop {
                 } else if event == WM_RBUTTONUP {
                     let hmenu = CreatePopupMenu();
                     let open_txt = to_wide_null("打开 Tavern Launcher");
+                    let start_txt = to_wide_null("恢复/启动管理后台");
                     let exit_txt = to_wide_null("停止全部环境并退出");
                     AppendMenuW(hmenu, MF_STRING, CMD_OPEN_UI, open_txt.as_ptr());
+                    AppendMenuW(hmenu, MF_STRING, CMD_START_DAEMON, start_txt.as_ptr());
                     AppendMenuW(hmenu, MF_STRING, CMD_SHUTDOWN_ALL, exit_txt.as_ptr());
                     let mut pt = POINT { x: 0, y: 0 };
                     GetCursorPos(&mut pt);
@@ -311,6 +428,11 @@ mod desktop {
                 let id = wparam & 0xFFFF;
                 if id == CMD_OPEN_UI {
                     if let Some(st) = UI_STATE.get() {
+                        open_in_default_browser(&st.ui_url);
+                    }
+                } else if id == CMD_START_DAEMON {
+                    if let Some(st) = UI_STATE.get() {
+                        let _ = st.ensure_daemon();
                         open_in_default_browser(&st.ui_url);
                     }
                 } else if id == CMD_SHUTDOWN_ALL {
@@ -372,6 +494,43 @@ mod desktop {
             }
         }
 
+        // Single-instance desktop tray reuse: if another tray shell is already serving this profile,
+        // ensure daemon is up (user manually reopened app) and open the existing UI tab cleanly.
+        let ui_ep_path = profile_dir.join("ui-endpoint.json");
+        if headless_ui_port.is_none() {
+            if let Ok(raw) = fs::read_to_string(&ui_ep_path) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(existing_url) = v.get("url").and_then(|u| u.as_str()) {
+                        let existing_addr = existing_url
+                            .trim_start_matches("http://")
+                            .trim_end_matches('/');
+                        if let Ok(mut s) = TcpStream::connect(existing_addr) {
+                            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                            let req = format!(
+                                "GET /icon.svg HTTP/1.1\r\nHost: {existing_addr}\r\nConnection: close\r\n\r\n"
+                            );
+                            let mut buf = [0u8; 32];
+                            if s.write_all(req.as_bytes()).is_ok()
+                                && s.read(&mut buf).unwrap_or(0) > 0
+                                && String::from_utf8_lossy(&buf).contains("200 OK")
+                            {
+                                let helper = UiBridge {
+                                    profile_dir: profile_dir.clone(),
+                                    ui_url: existing_url.to_string(),
+                                    stop_flag: AtomicBool::new(false),
+                                };
+                                let _ = helper.ensure_daemon();
+                                if open_on_start {
+                                    open_in_default_browser(existing_url);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let bind_port = headless_ui_port.unwrap_or(0);
         let listener = match TcpListener::bind(("127.0.0.1", bind_port)) {
             Ok(l) => l,
@@ -381,10 +540,18 @@ mod desktop {
         let ui_url = format!("http://{local_addr}/");
 
         let bridge = Arc::new(UiBridge {
-            profile_dir,
+            profile_dir: profile_dir.clone(),
             ui_url: ui_url.clone(),
             stop_flag: AtomicBool::new(false),
         });
+        let _ = bridge.ensure_daemon();
+        if headless_ui_port.is_none() {
+            let _ = fs::create_dir_all(&profile_dir);
+            let _ = fs::write(
+                &ui_ep_path,
+                serde_json::json!({ "pid": std::process::id(), "url": ui_url }).to_string(),
+            );
+        }
         let _ = UI_STATE.set(Arc::clone(&bridge));
 
         let http_bridge = Arc::clone(&bridge);
@@ -421,13 +588,22 @@ mod desktop {
         unsafe {
             let hinst = GetModuleHandleW(ptr::null());
             let class_name = to_wide_null("TavernLauncherTrayWindow");
+            let app_icon = {
+                // MAKEINTRESOURCEW(1): embedded beer mug icon resource compiled by build.rs
+                let embedded = LoadIconW(hinst, std::ptr::without_provenance::<u16>(1));
+                if embedded.is_null() {
+                    LoadIconW(ptr::null_mut(), IDI_APPLICATION)
+                } else {
+                    embedded
+                }
+            };
             let wc = WNDCLASSW {
                 style: 0,
                 lpfnWndProc: Some(tray_wnd_proc),
                 cbClsExtra: 0,
                 cbWndExtra: 0,
                 hInstance: hinst,
-                hIcon: LoadIconW(ptr::null_mut(), IDI_APPLICATION),
+                hIcon: app_icon,
                 hCursor: ptr::null_mut(),
                 hbrBackground: ptr::null_mut(),
                 lpszMenuName: ptr::null(),
@@ -454,7 +630,7 @@ mod desktop {
             nid.uID = 1;
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = WM_TRAY_CALLBACK;
-            nid.hIcon = LoadIconW(ptr::null_mut(), IDI_APPLICATION);
+            nid.hIcon = app_icon;
             let tip = to_wide_null("Tavern Launcher（后台运行中）");
             let copy_len = tip.len().min(nid.szTip.len());
             nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
@@ -466,6 +642,7 @@ mod desktop {
                 DispatchMessageW(&msg);
             }
             Shell_NotifyIconW(NIM_DELETE, &nid);
+            let _ = fs::remove_file(&ui_ep_path);
         }
     }
 }

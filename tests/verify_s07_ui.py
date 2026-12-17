@@ -31,39 +31,47 @@ def main():
         page = context.new_page()
         page.goto(f"{ui_url}/", wait_until="networkidle")
 
-        body_text = page.locator("body").inner_text()
-        assert "Tavern Launcher" in body_text
-        assert "环境列表" in body_text
-        assert "新建空白 ST 环境" in body_text
-        assert "设备与局域网" in body_text
-        assert "故障与诊断" in body_text
-        assert "停止全部环境并退出" in body_text
-        assert "Node.js 24.24.0" in body_text
+        assert "Tavern Launcher" in page.locator(".brand").inner_text()
+        assert page.locator("#panel-environments h1").inner_text() == "我的环境"
+        assert page.locator("#btnToggleCreate").inner_text() == "新建环境"
+        for tab, heading in [("devices", "设备与局域网"), ("faults", "故障与诊断"), ("settings", "设置")]:
+            page.click(f"button.nav-btn[data-tab='{tab}']")
+            assert page.locator(f"#panel-{tab} h1").inner_text() == heading
+            assert page.locator(f"#panel-{tab}").is_visible()
+        assert page.locator("#btnGlobalExit").is_visible()
+        assert "24.24.0" in page.locator("#panel-settings").inner_text()
         result["desktop_zh_ok"] = True
 
         forbidden = ["CordisTavern", "async-opt", "异步优化版", "插件兼容层"]
-        lower_text = body_text.lower()
+        lower_text = page.locator("body").text_content().lower()
         for word in forbidden:
             assert word.lower() not in lower_text, f"Forbidden v1 term found: {word}"
         result["zero_ct_entries"] = True
 
         # Switch to Settings tab and verify theme selector light/dark/system
-        page.click("button.nav-btn[data-tab='settings']")
-        page.select_option("#themeSelect", "light")
+        page.click("#themeSelect [data-theme-choice=light]")
         light_bg = page.evaluate("getComputedStyle(document.body).backgroundColor")
         assert page.evaluate("document.documentElement.getAttribute('data-theme')") == "light"
 
-        page.select_option("#themeSelect", "dark")
+        page.click("#themeSelect [data-theme-choice=dark]")
         dark_bg = page.evaluate("getComputedStyle(document.body).backgroundColor")
         assert page.evaluate("document.documentElement.getAttribute('data-theme')") == "dark"
         assert light_bg != dark_bg, f"Expected distinct light ({light_bg}) and dark ({dark_bg}) backgrounds"
 
-        page.select_option("#themeSelect", "system")
+        page.reload(wait_until="networkidle")
+        assert page.locator("html").get_attribute("data-theme") == "dark"
+        page.click("header [data-theme-choice=system]")
+        for tone in ["dark", "light"]:
+            page.emulate_media(color_scheme=tone)
+            page.wait_for_selector(f"html[data-theme=system][data-tone={tone}]")
         result["theme_switch_ok"] = True
 
         # Return to Environments tab and create blank ST 1.19.1 environment via UI
         page.click("button.nav-btn[data-tab='environments']")
         page.click("#btnToggleCreate")
+        assert page.locator("#modalTitle").inner_text() == "新建环境"
+        assert page.input_value("#installMode") == "online"
+        page.select_option("#installMode", "blank")
         page.fill("#newEnvId", "env-s07")
         page.fill("#newEnvName", "主酒馆 S07")
         page.fill("#newEnvPort", str(env_port))
@@ -81,6 +89,11 @@ def main():
         result["started_via_ui"] = True
         result["open_origin"] = open_btn.get_attribute("data-origin")
         assert result["open_origin"] == f"http://st-env-s07.localhost:{env_port}"
+        assert page.locator("article canvas").evaluate("c => c.getContext('2d').getImageData(80,40,1,1).data[3]") == 255
+        page.click("article [data-act=more]")
+        page.click("#modal [data-act=info]")
+        assert result["open_origin"] in page.locator("#modal").inner_text()
+        page.click("#modal [data-act=cancel]")
 
         page.screenshot(path=str(out_dir / "s07-desktop-1280x800.png"), full_page=True)
 

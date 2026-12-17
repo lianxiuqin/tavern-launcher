@@ -136,6 +136,82 @@ fn _platform_enum_check() -> (TargetPlatform, TargetArch) {
 mod android_jni {
     use jni::objects::{JClass, JString};
     use jni::sys::jstring;
+    #[no_mangle]
+    pub extern "system" fn Java_org_tavernlauncher_core_NativeCore_installStatus<'local>(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        cache: JString<'local>,
+    ) -> jstring {
+        let dir = get_str(&mut env, &cache);
+        let result = crate::install::status(
+            std::path::Path::new(&dir),
+            &crate::manifest::TargetSpec::android_arm64(),
+        );
+        installation_result(&env, result)
+    }
+
+    fn installation_result(
+        env: &JNIEnv<'_>,
+        result: Result<serde_json::Value, crate::error::CoreError>,
+    ) -> jstring {
+        let response = match result {
+            Ok(data) => crate::error::ApiResponse::success(data),
+            Err(err) => crate::error::ApiResponse::failure(err),
+        };
+        ret_str(env, &serde_json::to_string(&response).unwrap())
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_tavernlauncher_core_NativeCore_installing<'local>(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        id: JString<'local>,
+    ) -> jni::sys::jboolean {
+        crate::install::busy(&get_str(&mut env, &id)) as jni::sys::jboolean
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_tavernlauncher_core_NativeCore_installStock<'local>(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        id: JString<'local>,
+        root: JString<'local>,
+        cache: JString<'local>,
+        options: JString<'local>,
+        fd: jni::sys::jint,
+    ) -> jstring {
+        use std::os::fd::FromRawFd;
+        // SAFETY: Java relinquishes ownership via ParcelFileDescriptor.detachFd
+        // exactly once. File closes it on validation failure or worker exit.
+        let offline = if fd >= 0 {
+            Some(unsafe { std::fs::File::from_raw_fd(fd) })
+        } else {
+            None
+        };
+        let result =
+            serde_json::from_str::<crate::install::InstallOptions>(&get_str(&mut env, &options))
+                .map_err(|_| {
+                    crate::error::CoreError::new(
+                        crate::error::ErrorCode::InvalidJson,
+                        "安装参数错误",
+                    )
+                })
+                .and_then(|opts| {
+                    crate::install::Install {
+                        env_id: get_str(&mut env, &id),
+                        root: get_str(&mut env, &root).into(),
+                        cache: get_str(&mut env, &cache).into(),
+                        target: crate::manifest::TargetSpec::android_arm64(),
+                        urls: opts.urls,
+                        source: opts.source,
+                        mirror: opts.mirror,
+                        offline,
+                    }
+                    .start(|| {})
+                });
+        installation_result(&env, result)
+    }
+
     use jni::JNIEnv;
 
     use super::{

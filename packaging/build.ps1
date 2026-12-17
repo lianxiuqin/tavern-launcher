@@ -80,6 +80,8 @@ try {
 
     Write-Output "=== [4/5] Build Android ARM64 (libtavern_core.so + tavern-cli, API 29+, 16KB aligned) ==="
     $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $ndkClang
+    $env:CC_aarch64_linux_android = $ndkClang
+    $env:AR_aarch64_linux_android = Join-Path $ndkLlvmBin "llvm-ar.exe"
     $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS = "$remapFlags -C link-arg=-Wl,-z,max-page-size=16384"
     & $cargo build --release --target aarch64-linux-android -p tavern-core -p tavern-cli
     if ($LASTEXITCODE -ne 0) { throw "Android ARM64 build failed" }

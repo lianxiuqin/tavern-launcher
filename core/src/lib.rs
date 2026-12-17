@@ -5,6 +5,7 @@ pub mod bundle;
 pub mod error;
 pub mod ffi;
 pub mod files_diag;
+pub mod install;
 pub mod manifest;
 pub mod pairing;
 pub mod path_guard;

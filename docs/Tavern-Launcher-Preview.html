@@ -1,0 +1,524 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="system">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>Tavern Launcher · 交互预览</title>
+<script>
+try { document.documentElement.dataset.theme = localStorage.getItem('tavern-preview-appearance') || 'system' } catch {}
+</script>
+<style>
+*{box-sizing:border-box}
+:root{
+ color-scheme:light;--bg:#f8f6f1;--panel:#fffefa;--ink:#2b241e;--muted:#736c62;--line:#e6e0d6;
+ --soft:#f1ede5;--hot:#ffb12f;--hover:#ffc053;--brown:#8d4a08;--tint:#fff0d3;--green:#146a48;--leaf:#e1f4e8;--danger:#ad372d;
+ --shadow:0 6px 16px -10px #5c3a1924,0 1px 3px #60320f08;--land:#eae5da;
+ --wrap:1080px;--pad:clamp(20px,5vw,68px);
+ font:16px/1.5 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+}
+:root[data-tone=dark]{
+ color-scheme:dark;--bg:#161513;--panel:#22201e;--ink:#f7f2e9;--muted:#b9b1a6;--line:#393530;
+ --soft:#302d29;--brown:#ffbc51;--tint:#47331c;--green:#79e3ab;--leaf:#1e402f;--danger:#ff968a;--shadow:0 5px 20px #0001;--land:#211f1b;
+}
+body{margin:0;color:var(--ink);background:var(--bg);min-height:100vh;min-height:100dvh;display:flex;flex-direction:column}
+button,input{font:inherit;color:inherit}
+button,a{-webkit-tap-highlight-color:transparent;touch-action:manipulation}
+button{border:none;background:none;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:8px;min-height:44px;font-size:15px;font-weight:600;padding:0 15px;border-radius:12px;transition:background .15s,transform .15s,color .15s;white-space:nowrap}
+button:active{transform:scale(.97)}
+button:disabled{opacity:.6;cursor:wait}
+button:focus-visible,input:focus-visible{outline:3px solid var(--brown);outline-offset:3px}
+svg{width:20px;height:20px;flex-shrink:0;vertical-align:middle;fill:none;stroke:currentColor;stroke-width:1.85;stroke-linecap:round;stroke-linejoin:round}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(24px,2.1vw,30px);letter-spacing:-.04em}
+h2{font-size:21px;letter-spacing:-.025em;line-height:1.35;overflow-wrap:anywhere}
+h3{font-size:14px;color:var(--muted);font-weight:550;margin:26px 0 10px 4px}
+p,.hint{color:var(--muted);font-size:14px;line-height:1.75;overflow-wrap:anywhere}
+.primary{color:#30200b;background:var(--hot)}
+.secondary,.outline{border:1px solid var(--line);background:var(--panel)}
+.outline{color:var(--brown);background:var(--tint);border-color:transparent}
+.danger{color:var(--danger)}
+.icon{width:44px;padding:0;color:var(--muted);flex:none}
+.row,.split,.brand,.head,.meta,.line,.tabs,.theme,.controls,.tag{display:flex;align-items:center}
+.split,.head,.line{justify-content:space-between;gap:12px}
+.row,.controls{gap:10px}
+header{background:var(--panel);border-bottom:1px solid var(--line);padding-top:env(safe-area-inset-top)}
+.frame{width:min(calc(100% - var(--pad) * 2),var(--wrap));margin-inline:auto}
+.head{height:80px}
+.brand{font:bold 21px/1.2 "Segoe UI",system-ui,sans-serif;letter-spacing:-.8px;gap:10px;white-space:nowrap}
+.brand svg{height:39px;width:39px;stroke:none}
+.tabs{align-self:stretch;gap:clamp(10px,2vw,32px)}
+.tabs button{position:relative;height:100%;padding:0 9px;border-radius:0;font-size:16px;color:var(--muted)}
+.tabs button[aria-current]{color:var(--brown)}
+.tabs button[aria-current]::after{content:"";position:absolute;bottom:-1px;height:3px;background:var(--hot);border-radius:3px;inset-inline:6px}
+.theme{padding:4px;gap:3px;border-radius:14px;background:var(--soft)}
+.theme button{transition:transform .15s;font-size:13px;border-radius:10px;padding:0 12px;color:var(--muted);min-height:36px;gap:6px}
+.theme svg{width:17px;height:17px}
+.theme [aria-pressed=true]{color:var(--ink);background:var(--panel);box-shadow:0 1px 4px #160a001a}
+main{padding-top:clamp(32px,5vw,68px);padding-bottom:42px}
+.top{margin-bottom:26px}
+.count{font-size:14px;color:var(--muted);background:var(--soft);border:1px solid var(--line);padding:1px 9px;border-radius:9px;font-weight:600}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:26px}
+.panel{border-radius:20px;border:1px solid var(--line);box-shadow:var(--shadow);overflow:hidden;background:var(--panel)}
+.cover{position:relative;isolation:isolate}
+canvas{image-rendering:pixelated;width:100%;display:block}
+.cover canvas{aspect-ratio:8/3;object-fit:cover}
+.tag{position:absolute;top:16px;left:16px;border-radius:20px;font-size:13px;font-weight:650;gap:7px;line-height:28px;padding:0 11px;color:#49484b;background:#fffcf5ee;box-shadow:0 1px 5px #0001}
+.tag:before{content:"";background:#86868b;width:8px;height:8px;border-radius:50%}
+.tag.on{color:#135939;background:#effff4f5}
+.tag.on:before{background:#1da76a;box-shadow:0 0 0 3px #28b46719}
+.details{padding:18px 24px 24px}
+.details .icon{margin-right:-10px}
+.details .icon svg{width:23px;height:23px}
+.details h2{font-size:23px}
+.meta{color:var(--muted);font-size:14px;gap:7px;margin:2px 0 24px;flex-wrap:wrap}
+.meta svg{width:17px;height:17px}
+.meta i{height:13px;width:1px;background:var(--line);margin:0 6px}
+.actions{display:flex;gap:12px}
+.actions button{height:48px}
+.actions button:first-child{flex:1}
+.actions .secondary{min-width:27%}
+.actions svg{width:18px;height:18px}
+.narrow{max-width:760px;margin:auto}
+.empty{padding:54px 24px;text-align:center;display:grid;gap:12px;justify-items:center}
+.empty .primary,.empty .secondary{margin-top:14px}
+.big{width:76px;height:76px;border-radius:25px;display:grid;place-items:center;background:var(--tint);color:var(--brown);margin-bottom:6px}
+.big svg{height:36px;width:36px}
+.big.ok{background:var(--leaf);color:var(--green)}
+.line{padding:16px 21px;min-height:62px;width:100%;border-radius:0;font-size:15px;font-weight:500;white-space:normal;text-align:left}
+.line+.line{border-top:1px solid var(--line)}
+.line span{overflow-wrap:anywhere;min-width:0}
+.line .row svg{color:var(--muted)}
+.end{font-size:14px;color:var(--muted);text-align:right}
+.note{margin:12px 4px 0}
+footer{margin-top:auto;color:var(--muted);font-size:12px;text-align:center;position:relative;overflow:hidden;padding:32px 0}
+footer canvas{position:absolute;inset:auto 0 0;width:100%;height:100%;z-index:-1}
+dialog{background:var(--panel);color:var(--ink);border:1px solid var(--line);box-shadow:0 20px 90px #130a0026;border-radius:23px;width:min(440px,calc(100% - 32px));padding:20px 24px 24px;max-height:88dvh}
+dialog::backdrop{background:#110d0970;backdrop-filter:blur(4px)}
+dialog .split{margin:0 -9px 16px 0}
+dialog .line{padding:13px 4px}
+dialog .row{justify-content:flex-end;margin-top:22px}
+dialog label{font-size:14px;display:block;margin:10px 0}
+input{display:block;width:100%;padding:11px 13px;border:1px solid var(--line);background:var(--bg);border-radius:10px;margin-top:8px}
+#toast{position:fixed;bottom:32px;left:50%;transform:translateX(-50%);width:max-content;max-width:90%;padding:12px 18px;font-size:14px;color:var(--panel);background:var(--ink);border-radius:13px;pointer-events:none;z-index:10;box-shadow:var(--shadow);text-align:center}
+#toast:empty{display:none}
+@media (hover:hover){
+ button:not(.primary):not([aria-pressed]):not([aria-current]):hover{background:var(--soft);color:var(--ink)}
+ .primary:hover{background:var(--hover)}
+}
+@media (max-width:1020px){
+ .head .theme span{display:none}
+ .head .theme button{width:40px;padding:0}
+ .grid{gap:18px}
+ .details{padding:12px 18px 18px}
+ .tabs{gap:4px}
+}
+@media(max-width:800px){
+ .tabs{position:fixed;bottom:0;left:0;right:0;z-index:5;height:calc(68px + env(safe-area-inset-bottom));background:var(--panel);border-top:1px solid var(--line);padding-bottom:env(safe-area-inset-bottom);gap:0;box-shadow:0 -3px 16px #2b170005}
+ .tabs button{flex:1;flex-direction:column;gap:3px;font-size:12px;padding:0}
+ .tabs button[aria-current]::after{display:none}
+ .tabs svg{height:31px;width:55px;padding:4px 15px;border-radius:24px}
+ .tabs button[aria-current] svg{background:var(--tint)}
+ .head{height:68px}
+ main{padding-block:26px 14px}
+ body{padding-bottom:calc(68px + env(safe-area-inset-bottom))}
+ #toast{bottom:calc(85px + env(safe-area-inset-bottom))}
+ .grid{grid-template-columns:1fr}
+ .frame{max-width:560px}
+ .top{margin-bottom:16px}
+ .brand{font-size:18px;gap:7px}
+ .brand svg{width:33px;height:33px}
+ .head .theme button{width:40px;min-height:38px}
+ .top .primary{font-size:14px;padding:0 13px;gap:5px}
+ .controls{gap:6px}
+ .panel{border-radius:17px}
+ .details h2{font-size:20px}
+ .details{padding:8px 17px 17px}
+ .meta{margin:0 0 16px;font-size:13px}
+ .actions{gap:10px}
+ .actions button{height:45px}
+ .tag{font-size:12px;left:10px;top:10px;line-height:26px}
+ .cover canvas{aspect-ratio:2.9}
+ .line{padding:13px 16px}
+ .line.appearance{display:block}
+ .appearance .theme{margin-top:12px}
+ .appearance button{flex:1;padding:0 6px;min-height:42px}
+ .empty{padding:38px 14px}
+ footer{padding:6px 0 12px}
+}
+@media(max-width:480px){
+ :root{--pad:16px}
+ main{padding-top:18px}
+ h1{font-size:23px}
+ .top{margin-bottom:13px}
+ .grid{gap:16px}
+ dialog{margin:auto 0 0;width:100%;max-width:none;padding:16px 20px calc(22px + env(safe-area-inset-bottom));border-radius:22px 22px 0 0}
+}
+@media(max-width:374px){
+ :root{--pad:12px}
+ .brand{font-size:16px}
+ .head .theme{gap:0;padding:2px}
+ .head .theme button{width:34px}
+ .count{display:none}
+ .line{font-size:14px}
+ .appearance button{font-size:12px;padding:0 4px}
+ .meta{gap:5px}
+}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header><div class="frame head">
+<div class="brand">
+<svg viewBox="0 0 32 32" aria-hidden="true" shape-rendering="crispEdges">
+<path fill="#3c281c" d="M2 5h3V2h7V0h6v2h6v3h2v5h5v13h-3v3h-5v4H4v-3H2z"/>
+<path fill="#e69426" d="M22 12h7v10h-2v2h-5z"/><path fill="var(--panel)" d="M23 14h4v6h-2v2h-2z"/>
+<path fill="#f3a229" d="M5 10h15v17H5z"/><path fill="#c36519" d="M16 11h4v15h-4zM5 24h15v3H5z"/>
+<path fill="#ffda63" d="M6 10h4v13H6zM12 12h2v11h-2z"/>
+<path fill="#fff3cd" d="M4 6h3V4h6V2h4v2h5v2h2v4h-5v4h-3v-4h-6v2H4z"/>
+<path fill="white" d="M6 6h5v2H6zM13 4h3v2h-3z"/>
+</svg>Tavern Launcher</div>
+<nav class="tabs" aria-label="主导航"></nav><div id="appearance"></div>
+</div></header>
+<main class="frame" id="page"></main>
+<footer><canvas id="hills" width="800" height="55" aria-hidden="true"></canvas>交互预览 · 仅使用模拟数据</footer>
+<dialog id="modal" aria-labelledby="modalTitle"></dialog>
+<div id="toast" role="status"></div>
+<script>
+
+// Original pixel landscapes. Draw on an integer grid so the covers work offline.
+function paint(c,night=false){
+ const ctx=c.getContext('2d'), W=c.width,H=c.height;
+ let seed=night?781:934;
+ const rnd=n=>Math.floor((seed=seed*16807%2147483647)/2147483647*n);
+ function r(x,y,w,h,col){ctx.fillStyle=col;ctx.fillRect(Math.floor(x),Math.floor(y),Math.floor(w),Math.floor(h))}
+ function disk(x,y,a,col){for(let j=-a;j<=a;j++){let i=Math.floor(Math.sqrt(a*a-j*j));r(x-i,y+j,i*2+1,1,col)}}
+ function pine(x,y,h,col,lit){
+   r(x-1,y-h,Math.max(1,h/16),h,col)
+   for(let j=2;j<h*.92;j++){
+     let z=Math.round((j/h*.17+.022)*h*(.66+(j%(h/6))/(h/6)*.5));
+     let w=z+rnd(1+h/26);r(x-w,y-h+j,2*w+1,1,col)
+     if(lit && rnd(3)==0)r(x-w,y-h+j,rnd(w)+1,1,lit)
+   }
+ }
+ if(c.id==='hills'){
+   let shade=getComputedStyle(c).getPropertyValue('--land').trim();
+   for(let x=0;x<W;x++){
+     let h=Math.abs(x-W/2)/W*2;
+     let y=H-Math.round(Math.pow(h,4)*(33+7*Math.cos(x/23)+rnd(4)));
+     r(x,y,1,H-y,shade);if(h>.48&&rnd(6)==0)pine(x,y+3,rnd(24)*h*h+4,shade)
+   }return
+ }
+ const sky=ctx.createLinearGradient(0,0,0,68);
+ (night?['#172653','#344f8a','#568fb0','#a4d5ce']:['#e67155','#ff9960','#ffcc72','#fff3ad']).forEach((col,i)=>sky.addColorStop(i/3,col));
+ r(0,0,W,H,sky);
+ let sx=night?167:78,sy=night?26:42;
+ let glow=ctx.createRadialGradient(sx,sy,7,sx,sy,night?40:63);
+ glow.addColorStop(0,night?'#aaf4ff61':'#fff893e9');glow.addColorStop(1,'#ffffff00');r(0,0,W,75,glow);
+ if(night){
+   for(let i=0;i<115;i++){
+     let x=rnd(W),y=rnd(41);r(x,y,1,1,['#bddef6','#688db6','#e8f4e3'][rnd(3)]);
+     if(i%18===0){r(x-1,y,3,1,'#acd5e6');r(x,y-1,1,3,'#ecffff')}
+   }
+   disk(sx,sy,10,'#fff7cf');disk(sx+4,sy-4,9,'#3d6695');
+ }else disk(sx,sy,12,'#fffac2')
+ for(let i=0;i<24;i++){
+   let x=rnd(284)-28,y=5+rnd(41);
+   if(Math.abs(x-sx)<26)continue;
+   for(let j=0;j<7;j++){
+     let k=rnd(7),w=6+rnd(24);r(x+k*2,y-j%4,w,1+rnd(2),night?'#79acc336':'#ffc17b');
+   }
+   r(x-5,y+1,36,1,night?'#8ad0dc40':'#ffe795');
+ }
+ function ridge(points,col,noise,snow){
+   let jitter=0;
+   for(let i=0;i<points.length-1;i++){
+     let [x1,y1]=points[i],[x2,y2]=points[i+1];
+     for(let x=x1;x<x2;x++){
+       jitter=.73*jitter+(rnd(5)-2)*noise;
+       let y=Math.round(y1+(x-x1)*(y2-y1)/(x2-x1)+jitter);
+       r(x,y,1,H-y,col);
+       if(snow&&y<49)r(x,y,1,Math.max(0,Math.floor((49-y)*.57)+rnd(5)-1),y2>y1?'#8abdd1':'#d5e8e4');
+     }
+   }
+ }
+ if(night){
+   ridge([[0,37],[34,49],[65,29],[80,40],[100,19],[109,31],[119,25],[150,53],[178,44],[200,26],[223,45],[256,33]],'#48769b',.58,true);
+   ridge([[0,40],[57,57],[85,40],[94,48],[117,42],[155,60],[200,46],[224,32],[256,50]],'#32547a',.6);
+ }else{
+   ridge([[0,38],[40,48],[52,42],[82,61],[115,42],[129,46],[158,25],[226,48],[256,24]],'#dc7850',.63);
+   ridge([[0,46],[28,44],[64,65],[85,60],[101,55],[114,57],[143,44],[200,60],[256,29]],'#a1534a',.45)
+   for(let x=18;x<140;x+=4){
+     let y=59+Math.round(Math.sin(x/12)*4)+rnd(4),h=rnd(8)+2;
+     r(x,y,6,10,'#934350');r(x+1,y+1,1,2,'#ffb969');
+     if(h>7){r(x,y-h,4,h,'#994454');for(let j=0;j<7;j++)r(x+2-j/2,y-h-7+j,j*.86+1,1,'#994454')}
+   }
+   for(let [x,y] of [[53,32],[44,36],[60,26],[97,29],[103,26]]){
+     r(x,y,1,1,'#823847');r(x-2,y-1,2,1,'#823847');r(x+1,y-1,2,1,'#823847')
+   }
+ }
+ let mid=night?'#22425e':'#693749',dark=night?'#112841':'#402539',deep=night?'#091b32':'#291d30';
+ for(let x=0;x<W;x++){
+   let y=68-Math.round(Math.abs(x-(night?150:73))*.115+3*Math.sin(x/17));
+   r(x,y,1,74-y,mid);if(rnd(2))pine(x,y+2,4+rnd(9),mid)
+ }
+ r(0,71,W,25,night?'#37668b':'#df7a4a');
+ for(let i=0;i<450;i++){
+   let y=71+rnd(25),x=rnd(256);
+   r(x,y,1+rnd(12),1,(night?['#2a5078','#497f9e','#285278']:['#9e4446','#ed9458','#ffb864'])[rnd(3)]);
+   r(sx+rnd(18)-11,y,rnd(7),1,night?'#98c9d8':'#ffe192')
+ }
+ function bank(a,b,y,col){
+   for(let x=a;x<b;x++)r(x,y+Math.sin(x/10)*1.6+rnd(3),1,Math.max(1,76-y),col)
+ }
+ if(night){
+   bank(0,118,69,dark);bank(204,256,69,dark)
+   for(let x=0;x<104;x+=4)pine(x,72,rnd(34)+14,dark,'#204760');
+   for(let x=198;x<256;x+=6)pine(x,77,18+rnd(34),dark,'#21485b')
+ }else{
+   bank(109,256,73,dark);bank(0,42,76,dark);
+   for(let x=113;x<256;x+=5)pine(x,77,16+rnd(33),dark)
+ }
+ function house(X,Y,s){
+   function b(x,y,w,h,col){r(X+Math.round(x*s),Y+Math.round(y*s),Math.max(1,Math.ceil(w*s)),Math.max(1,Math.ceil(h*s)),col)}
+   let wood=night?'#272139':'#492233',light=night?'#955341':'#e8974e',wall=night?'#51344a':'#ae5040';
+   let roof=night?'#17233b':'#672837', tile=night?'#294765':'#b7432e';
+   for(let j=0;j<21;j++)b(40+Math.sin(j*.42)*3+j*.58,-j,5+rnd(6),2,night?'#add3eb22':'#fff5cd38');
+   b(39,0,7,23,wood);b(40,2,2,20,wall);b(38,0,9,3,roof)
+   b(-1,30,78,42,wood);b(2,35,43,33,light);b(47,35,27,34,wall)
+   for(let i=0;i<30;i++)b(2+rnd(70),37+rnd(29),2+rnd(4),1,wall);
+   for(let y=0;y<28;y++){
+     let left=21-y*.95;
+     b(left,5+y,38+y*1.64,1,roof);
+     b(left+1,5+y,37+y*1.64,1,tile)
+     for(let j=0;j<15;j++)b(left+1+rnd(34+y*1.62),6+y,rnd(6)+1,1,y%4===0?roof:night?'#345676':'#953229');
+     if(y%5===0)b(25+y*.68,5+y,24,1,night?'#38617a':'#ef7033')
+   }
+   b(0,32,82,4,wood);b(0,32,82,1,roof);
+   for(let y=0;y<32;y++){
+     let w=y*.82;b(21-w,2+y,w*2+1,1,wood);
+     if(w>5)b(21-w+5,2+y,w*2-9,1,light);
+     b(20-w,2+y,3,1,night?'#486985':'#f68136');b(22+w,2+y,3,1,tile)
+   }
+   b(20,10,3,25,wood);b(0,34,46,3,wood);b(1,48,75,3,wood);
+   for(let x of [3,20,40,47,63,73])b(x,35,2,35,wood);
+   function windowPane(x,y,w,h){
+     b(x-2,y-2,w+4,h+4,wood);b(x,y,w,h,'#ff9b27');b(x,y+3,w,h-3,'#ffdc62');
+     b(x+1,y+4,2,h-4,'#fff392');b(x+w/2,y,1,h,wood);b(x,y+h/2,w,1,wood);b(x-3,y+h+1,w+6,1,roof)
+   }
+   windowPane(17,21,9,9);windowPane(9,39,7,7);windowPane(28,39,7,7);windowPane(52,39,7,7);
+   windowPane(9,55,7,10);windowPane(52,55,7,10);windowPane(66,55,4,10)
+   b(23,51,14,20,wood);b(25,53,10,17,wall);b(26,54,8,7,'#ffbd42');b(29,53,2,9,wood);b(32,64,1,1,'#ffda56');
+   for(let j=0;j<3;j++)b(22-j*2,69+j*2,16+j*4,2,j%2?wood:wall);
+   b(-15,36,22,2,wood);b(-12,38,1,5,wood);b(-5,38,1,5,wood);b(-15,41,14,13,wood);b(-14,42,12,11,'#cc7333');b(-13,43,10,9,roof);b(-11,45,5,5,'#ffbc36');b(-11,44,5,2,'#fff7d5');b(-6,46,2,3,'#ffd24a')
+   for(let x of [1,40,47,73]){
+     b(x,51,2,5,wood);b(x-1,55,4,6,wood);b(x,56,2,4,'#ffdf54')
+     let g=ctx.createRadialGradient(X+x*s,Y+57*s,0,X+x*s,Y+57*s,8*s)
+     g.addColorStop(0,'#ffbe37ad');g.addColorStop(1,'#ff8b2100');b(x-8,49,16,16,g)
+   }
+ }
+ if(night){
+   house(53,25,.66)
+   for(let i=0;i<65;i++)r(55+rnd(39),75+rnd(15),rnd(6),1,['#c88844','#74495a','#c36730'][rnd(3)]);
+   for(let j=0;j<5;j++)r(18,71+j,97-j*7,1,dark)
+   for(let j=0;j<4;j++)r(204+j*6,71+j,52,1,dark)
+   for(let j=0;j<11;j++)r(0,85+j,38+j*3,1,deep)
+ }else{
+   house(148,7,1);
+   bank(102,256,82,deep);bank(0,60,86,deep)
+   for(let j=0;j<13;j++)r(109+j,72+j,152,1,dark)
+   for(let j=0;j<12;j++)r(0,76+j,42+j*2,1,dark)
+   for(let j=0;j<12;j++)r(121-j,84+j,147,1,deep)
+   for(let j=0;j<16;j++)r(173-j*.65,81+j,18+j*.9,1,j%3?'#ac4c3b':'#df7245')
+ }
+ if(!night){
+   for(let x=112;x<166;x+=10){
+     r(x,77,3,11,deep);r(x,76,3,1,'#ae5137')
+   }
+   for(let y of [79,83]){r(110,y,55,2,deep);r(110,y-1,55,1,'#984637')}
+ }
+ for(let [x,h] of (night?[[2,68],[21,51],[204,47],[223,82],[241,65],[251,92]]:[[4,79],[21,52],[33,36],[244,63],[255,83]])){
+   pine(x,94,h,deep,night?'#173447':'#452439')
+ }
+ for(let x=0;x<256;x++){
+   let limit=night?142:177,d=Math.abs(x-limit);
+   if(d<20 || night&&d<55)continue
+   let y=98-Math.min(d*.1,12)+rnd(4);
+   for(let j=0;j<4;j++){
+     let a=rnd(5)+1;disk(x,y+j*2,a,j==0?mid:deep)
+   }
+   if(!rnd(2))r(x,y-rnd(9),1,10,deep);
+   if(rnd(3)===0)r(x,y-rnd(6),rnd(2)+1,1,night?'#7ec1c0':'#ffb92c')
+ }
+}
+
+const shapes={
+ home:'M3 4h7v7H3zM14 4h7v7h-7zM3 15h7v6H3zM14 15h7v6h-7z',
+ devices:'M11 17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2v2M5 21h6m-2-4v4M15 10h6q1 0 1 1v9q0 1-1 1h-6q-1 0-1-1v-9q0-1 1-1M17.5 18h1',
+ pulse:'M2 12h5l3-9 4 18 3-9h5',
+ settings:'M9 4l1-2h4l1 2 2 1 2-.2 2 3.5-1.3 2v3.4l1.3 2-2 3.5-2-.2-2 1-1 2h-4l-1-2-2-1-2 .2-2-3.5 1.3-2v-3.4L3 8.3l2-3.5 2 .2zM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0',
+ system:'M4 3h16q2 0 2 2v10q0 2-2 2H4q-2 0-2-2V5q0-2 2-2M12 17v4M8 21h8',
+ light:'M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0M12 1v2m0 18v2M1 12h2m18 0h2M4.2 4.2l1.5 1.5m12.6 12.6 1.5 1.5M4.2 19.8l1.5-1.5M18.3 5.7l1.5-1.5',
+ dark:'M20.9 13A9 9 0 0 1 11 3a9 9 0 1 0 9.9 10Z',
+ refresh:'M20 5v5h-5M4 19v-5h5m11-4a8.3 8.3 0 0 0-15-3M4 14a8.3 8.3 0 0 0 15 3',
+ plus:'M5 12h14M12 5v14',close:'M6 6l12 12M6 18 18 6',
+ more:'M5 12h.05m6.95 0h.05m6.95 0h.05',
+ port:'M4 4h16v13H4zM8 8v3m4-3v3m4-3v3M12 17v4M8 21h8',
+ layers:'M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5',
+ open:'M14 3h7v7M21 3 11 13M18 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5',
+ stop:'M6 5h12q1 0 1 1v12q0 1-1 1H6q-1 0-1-1V6q0-1 1-1Z',
+ play:'M6 4q0-1 1-.5l13 8q1 .5 0 1l-13 8q-1 .5-1-.5Z',
+ next:'M9 6l6 6-6 6',check:'M5 12l4 4L19 6',
+ shield:'M12 2q4 3 9 3v6q0 7-9 11-9-4-9-11V5q5 0 9-3M8 12l3 3 5-6',
+ scan:'M3 8V4q0-1 1-1h4m8 0h4q1 0 1 1v4M3 16v4q0 1 1 1h4m8 0h4q1 0 1-1v-4M2 12h20',
+ trash:'M3 6h18M9 6V3h6v3m-10 0 1 15h12l1-15M10 10v7m4-7v7',
+ edit:'M4 16 17 3l4 4-13 13-5 1zM14 6l4 4',
+ file:'M6 3h8l5 5v13H5V3zM14 3v6h5M9 13h6m-6 4h5'
+}
+const $=s=>document.querySelector(s)
+const icon=k=>'<svg aria-hidden="true" viewBox="0 0 24 24"><path '+(k==='more'?'style="stroke-width:3.5"':k==='play'||k==='stop'?'fill="currentColor" style="stroke-width:1"':'')+' d="'+shapes[k]+'"/></svg>'
+const esc=v=>String(v).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
+const pages={home:'环境',devices:'设备',pulse:'诊断',settings:'设置'}
+const modes={system:'跟随系统',light:'浅色',dark:'深色'}
+const media=matchMedia('(prefers-color-scheme: dark)'),root=document.documentElement
+const theme=()=>'<div class="theme" role="group" aria-label="界面主题">'+Object.entries(modes).map(([v,n])=>'<button data-theme-choice="'+v+'" aria-label="'+n+'" title="'+n+'">'+icon(v)+'<span>'+n+'</span></button>').join('')+'</div>'
+function apply(v){
+ if(!Object.hasOwn(modes,v))v='system'
+ root.dataset.theme=v
+ root.dataset.tone=v==='system'?(media.matches?'dark':'light'):v
+ document.querySelectorAll('[data-theme-choice]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.themeChoice===v)))
+ paint($('#hills'))
+}
+media.addEventListener('change',()=>apply(root.dataset.theme))
+$('#appearance').innerHTML=theme()
+$('.tabs').innerHTML=Object.entries(pages).map(([k,n])=>'<button data-tab="'+k+'">'+icon(k)+n+'</button>').join('')
+let envs=[{id:1,name:'MainTavern',port:8000,art:0},{id:2,name:'月影小屋',port:8001,art:1}]
+let serial=2,running=1,selected=1,paired=false,toastTimer
+const modal=$('#modal')
+const btn=(a,t,i='',cls='secondary')=>'<button data-act="'+a+'" class="'+cls+'">'+(i?icon(i):'')+t+'</button>'
+const tool=(a,i,t)=>'<button data-act="'+a+'" class="icon" title="'+esc(t)+'" aria-label="'+esc(t)+'">'+icon(i)+'</button>'
+const line=(name,v)=>'<div class="line"><span>'+name+'</span><span class="end">'+v+'</span></div>'
+const entry=(a,name,i)=>'<button data-act="'+a+'" class="line"><span class="row">'+icon(i)+name+'</span>'+icon('next')+'</button>'
+const title=(t,controls='',count='')=>'<div class="top split"><div class="row"><h1>'+t+'</h1>'+count+'</div><div class="controls">'+controls+'</div></div>'
+function notice(text){
+ clearTimeout(toastTimer);$('#toast').textContent=text
+ toastTimer=setTimeout(()=>$('#toast').textContent='',2500)
+}
+function popup(t,html){
+ modal.innerHTML='<div class="split"><h2 id="modalTitle">'+t+'</h2>'+tool('cancel','close','关闭')+'</div>'+html
+ if(!modal.open)modal.showModal()
+}
+function confirmBox(t,msg,a,label,style='primary'){
+ popup(t,'<p>'+msg+'</p><div class="row">'+btn('cancel','取消')+btn(a,label,'',style)+'</div>')
+}
+function card(e){
+ const active=running===e.id
+ return '<article class="panel" data-env="'+e.id+'"><div class="cover"><canvas aria-hidden="true" width="256" height="96"></canvas><span class="tag '+(active?'on':'')+'">'+(active?'运行中':'已停止')+'</span></div>'+
+ '<div class="details"><div class="split"><h2>'+esc(e.name)+'</h2>'+tool('more','more',e.name+' 的更多操作')+'</div>'+
+ '<div class="meta">'+icon('layers')+'SillyTavern 1.19.1<i></i>'+icon('port')+'端口 '+e.port+'</div><div class="actions">'+
+ (active?btn('open','打开酒馆','open','primary')+btn('stop','停止','stop'):btn('start','启动酒馆','play',running?'outline':'primary'))+'</div></div></article>'
+}
+const currentTab=()=>Object.hasOwn(pages,location.hash.slice(1))?location.hash.slice(1):'home'
+function render(){
+ let tab=currentTab(),html=''
+ document.querySelectorAll('[data-tab]').forEach(b=>b.dataset.tab===tab?b.setAttribute('aria-current','page'):b.removeAttribute('aria-current'))
+ if(tab==='home'){
+   html=title('我的环境',tool('refresh','refresh','刷新状态')+btn('new','新建环境','plus','primary'),'<span class="count">'+envs.length+'</span>')+
+    (envs.length?'<div class="grid">'+envs.map(card).join('')+'</div>':'<div class="panel empty"><div class="big">'+icon('layers')+'</div><h2>还没有环境</h2><p>点击「新建环境」创建你的第一间酒馆。</p></div>')
+ }
+ if(tab==='devices'){
+   html=title('设备与局域网')+(paired?
+    '<h3>已配对设备</h3><div class="panel">'+line('客厅电脑','已配对 · 普通权限')+line('可访问的环境','松林酒馆')+entry('unpair','解除配对','devices')+'</div>':
+    '<section class="panel empty"><div class="big">'+icon('devices')+'</div><h2>还没有配对设备</h2><p>让手机和电脑接入同一局域网，<br>再扫描电脑端生成的一次性二维码。</p>'+btn('pair','扫码配对','scan','primary')+'</section>')+
+    '<p class="note">局域网共享默认关闭。请在电脑端为需要访问的环境开启共享。</p>'
+ }
+ if(tab==='pulse'){
+   html=title('故障与诊断')+'<section class="panel empty"><div class="big ok">'+icon('shield')+'</div><h2>暂无故障记录</h2><p>遇到问题时，可预览并导出诊断报告。</p>'+btn('report','预览诊断报告','file')+'</section><p class="note">诊断信息仅保存在本机，导出前可查看脱敏内容，不会自动上传。</p>'
+ }
+ if(tab==='settings'){
+   html=title('设置')+'<h3>外观</h3><section class="panel"><div class="line appearance">界面主题'+theme()+'</div></section><h3>版本与更新</h3><section class="panel">'+line('SillyTavern','1.19.1')+line('内置 Node.js','24.24.0')+entry('update','检查启动器更新','refresh')+'</section><p class="note">仅手动检查更新，不会在后台自动联网。</p><h3>预览</h3><section class="panel">'+entry('reset','重置示例数据','layers')+'</section>'
+ }
+ $('#page').innerHTML=tab==='home'?html:'<div class="narrow">'+html+'</div>'
+ document.querySelectorAll('article canvas').forEach((el,i)=>paint(el,envs[i].art===1))
+ apply(root.dataset.theme)
+}
+
+function edit(e){
+ popup(e?'重命名环境':'新建环境','<form><label>环境名称<input required maxlength="32" placeholder="例如 星河酒馆" id="envName" autocomplete="off" value="'+(e?esc(e.name):'')+'"></label><p>'+(e?'只修改显示名称。':'将使用 SillyTavern 1.19.1，自动分配本机端口。')+'</p><div class="row"><button type="button" class="secondary" data-act="cancel">取消</button><button type="submit" class="primary">'+(e?'保存':'创建环境')+'</button></div></form>')
+ const input=$('#envName')
+ input.focus()
+ input.oninput=()=>input.setCustomValidity('')
+ $('form').onsubmit=ev=>{
+   ev.preventDefault()
+   let name=input.value.trim()
+   if(!name||envs.some(item=>item!==e && item.name===name)){
+     input.setCustomValidity(name?'这个名称已经被使用':'请输入环境名称');input.reportValidity();return
+   }
+   if(e)e.name=name
+   else{serial++;envs.push({id:serial,name,port:7999+serial,art:(serial-1)%2})}
+   done(e?'已保存名称':'已创建示例环境')
+   if(!e)$('article:last-child').scrollIntoView({block:'nearest'})
+ }
+}
+function done(message){
+ modal.close();render();notice(message)
+}
+document.addEventListener('click',ev=>{
+ const b=ev.target.closest('button')
+ if(!b)return
+ if(b.dataset.themeChoice){
+   let v=b.dataset.themeChoice;apply(v)
+   try{localStorage.setItem('tavern-preview-appearance',v)}catch{}
+   if(innerWidth<=1020&&b.closest('header'))notice('主题已切换为'+modes[v])
+   return
+ }
+ if(b.dataset.tab){if(b.dataset.tab!==currentTab())location.hash=b.dataset.tab;return}
+ const parent=b.closest('article')
+ if(parent)selected=Number(parent.dataset.env)
+ const e=envs.find(x=>x.id===selected),active=envs.find(x=>x.id===running)
+ const name=e?esc(e.name):''
+ switch(b.dataset.act){
+   case 'cancel':modal.close();break
+   case 'new':edit();break
+   case 'rename':edit(e);break
+   case 'refresh':render();notice('已刷新 · '+(running?1:0)+' 个环境运行中');break
+   case 'more':
+     popup(name,entry('info','环境详情','layers')+entry('rename','重命名','edit')+(running===e.id?'<p class="note">停止运行后可删除环境。</p>':btn('delete','删除环境','trash','line danger')));break
+   case 'info':
+     popup('环境详情',line('名称',name)+line('状态',running===e.id?'运行中':'已停止')+line('环境 ID','st-'+e.id)+line('本机端口',e.port)+line('局域网共享','已关闭')+line('数据目录','…/environments/st-'+e.id+'/data'));break
+   case 'open':
+     popup('打开酒馆','<p>已模拟打开「'+name+'」。正式版会进入 SillyTavern，预览页不会连接本地服务。</p><div class="row">'+btn('cancel','返回环境列表','','primary')+'</div>');break
+   case 'start':
+     if(active)confirmBox('切换运行环境？','Android 同时只能运行一个本地环境。将停止「'+esc(active.name)+'」，再启动「'+name+'」。','run','切换并启动')
+     else{running=e.id;done('已启动 '+e.name)}
+     break
+   case 'run':running=e.id;done('已启动 '+e.name);break
+   case 'stop':confirmBox('停止酒馆？','将停止「'+name+'」并断开当前连接。','halt','确认停止');break
+   case 'halt':running=null;done('已停止 '+e.name);break
+   case 'delete':confirmBox('删除示例环境？','「'+name+'」将从预览列表中移除，不会改动本机文件。','remove','删除','secondary danger');break
+   case 'remove':envs=envs.filter(x=>x!==e);done('已移除示例环境');break
+   case 'pair':confirmBox('模拟扫码配对','预览不会调用摄像头。模拟扫描「客厅电脑」的配对码，并由电脑端授予普通访问权限。','allow','模拟配对');break
+   case 'allow':paired=true;done('已配对客厅电脑');break
+   case 'unpair':confirmBox('解除配对？','解除后将无法访问这台电脑共享的酒馆。','revoke','解除配对','secondary danger');break
+   case 'revoke':paired=false;done('已解除配对');break
+   case 'report':
+     popup('诊断报告预览',line('报告类型','模拟数据')+line('SillyTavern','1.19.1')+line('环境总数',envs.length)+line('运行中',running?1:0)+line('故障记录','0 条')+'<div class="row">'+btn('cancel','取消')+btn('export','导出示例报告','','primary')+'</div>');break
+   case 'export':{
+     const blob=new Blob([JSON.stringify({preview:true,sillyTavern:'1.19.1',environments:envs.length,running:running?1:0,faults:[]},null,2)],{type:'application/json'})
+     const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='tavern-preview.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)
+     modal.close();notice('已请求下载示例报告');break
+   }
+   case 'update':popup('检查启动器更新','<p>这是离线预览，未连接更新服务器。正式版会在这里显示可用版本。</p><div class="row">'+btn('cancel','知道了','','primary')+'</div>');break
+   case 'reset':confirmBox('重置示例数据？','将恢复初始的两个示例环境并清空模拟配对。保留当前主题。','restore','重置');break
+   case 'restore':location.reload();break
+ }
+})
+window.addEventListener('hashchange',()=>{modal.close();notice('');render();window.scrollTo(0,0)})
+modal.addEventListener('click',e=>{
+ const rect=modal.getBoundingClientRect()
+ if(e.target===modal&&(e.clientX<rect.left||e.clientX>rect.right||e.clientY<rect.top||e.clientY>rect.bottom))modal.close()
+})
+render()
+</script>
+</body>
+</html>

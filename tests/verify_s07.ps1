@@ -30,7 +30,7 @@ Write-Host "=== [1/4] Verify Android APK embeds shared assets/ui/* and 16 KB ali
 $zip = [System.IO.Compression.ZipFile]::OpenRead($apkPath)
 try {
     $entries = $zip.Entries | ForEach-Object { $_.FullName }
-    foreach ($req in @("assets/ui/index.html", "assets/ui/app.css", "assets/ui/app.js", "assets/ui/i18n/zh-CN.json", "lib/arm64-v8a/libtavern_core.so")) {
+    foreach ($req in @("assets/ui/index.html", "assets/ui/app.css", "assets/ui/app.js", "assets/ui/art.js", "assets/ui/i18n/zh-CN.json", "lib/arm64-v8a/libtavern_core.so")) {
         if ($entries -notcontains $req) {
             throw "APK missing required asset/lib: $req"
         }

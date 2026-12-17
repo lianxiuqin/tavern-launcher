@@ -383,6 +383,32 @@ impl OperationArbiter {
         Ok(record)
     }
 
+    pub fn delete_environment(&self, env_id: &str) -> Result<EnvironmentRecord, CoreError> {
+        let mut guard = self.inner.lock().expect("arbiter lock");
+        if guard.global_exiting {
+            return Err(CoreError::new(
+                ErrorCode::GlobalShuttingDown,
+                "启动器正在整体退出，无法删除环境",
+            ));
+        }
+        let Some(existing) = guard.doc.environments.get(env_id) else {
+            return Err(CoreError::new(
+                ErrorCode::EnvironmentNotFound,
+                format!("找不到环境: {env_id}"),
+            ));
+        };
+        if existing.state != EnvLifecycleState::Stopped
+            && existing.state != EnvLifecycleState::Created
+        {
+            return Err(CoreError::new(
+                ErrorCode::EnvNotStopped,
+                format!("删除环境前须先停止运行，当前状态为 {:?}", existing.state),
+            ));
+        }
+        let removed = guard.doc.environments.remove(env_id).unwrap();
+        Ok(removed)
+    }
+
     pub fn execute(&self, req: OperationRequest) -> Result<OperationOutcome, CoreError> {
         let mut guard = self.inner.lock().expect("arbiter lock");
 

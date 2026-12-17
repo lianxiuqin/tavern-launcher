@@ -1,0 +1,21 @@
+{
+  "manifest": {
+    "format_version": 1,
+    "app_id": "sillytavern",
+    "variant": "stock",
+    "st_version": "1.19.1",
+    "build_number": 1,
+    "platform": "android",
+    "arch": "arm64",
+    "node_version": "24.24.0",
+    "entry": "stock/server.js",
+    "download_size": 135767531,
+    "extracted_size": 355603556,
+    "package_bytes": 135767531,
+    "files_digest_sha256": "8b4aed7672147887593786572a7f8d1ef790c40fe1ef5cf68881a0d7a9c9a81a",
+    "sha256": "ca0c8ac3b599bdd68617be07e063688f39384b29537a12d67a3316576ad4eee8",
+    "signature_algorithm": "ed25519",
+    "key_id": "dev-rc-key-1"
+  },
+  "signature_base64": "fnI6l5ubIWXaIacm6/UlRYs5pe+3/0MoZVqh26Qi21RDSPsF1vPyZc8oyl/AS8ptmi1pXPTPEFIUO5D76PbHBA=="
+}

@@ -14,6 +14,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.IBinder;
+import android.os.ParcelFileDescriptor;
 import android.view.View;
 import android.view.WindowInsets;
 import android.webkit.JavascriptInterface;
@@ -37,14 +38,11 @@ import org.tavernlauncher.core.NativeCore;
 
 import java.io.ByteArrayInputStream;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.zip.ZipEntry;
-import java.util.zip.ZipInputStream;
 
 /**
  * Tavern Launcher Android Activity (S07 Dual-Platform Shared UI + Isolated ST WebView).
@@ -280,53 +278,47 @@ public final class MainActivity extends Activity implements LocalTavernService.L
         }
     }
 
+    private String installCache() {
+        return new File(getFilesDir(), "st-cache").getPath();
+    }
+
+    private boolean canInstall(String id) {
+        LocalTavernService.ServiceSnapshot snap = service != null ? service.getSnapshot() : null;
+        return snap != null && !NativeCore.installing(id)
+                && !(id.equals(snap.activeEnvId) && snap.state != LocalTavernService.State.STOPPED)
+                && !id.equals(snap.targetEnvId);
+    }
+
     private void unpackOfflineBundleAsync(String envId, Uri zipUri) {
-        LocalTavernService.EnvConfig cfg;
-        synchronized (this) {
-            cfg = localEnvs.get(envId);
-        }
-        if (cfg == null) return;
-        Toast.makeText(this, "正在解包 ST 1.19.1 整包，请稍候…", Toast.LENGTH_LONG).show();
         new Thread(() -> {
-            try {
-                File progRoot = cfg.programRoot;
-                progRoot.mkdirs();
-                String canonRoot = progRoot.getCanonicalPath() + File.separator;
-                byte[] buf = new byte[65536];
-                int count = 0;
-                try (InputStream is = getContentResolver().openInputStream(zipUri);
-                     ZipInputStream zis = new ZipInputStream(is)) {
-                    ZipEntry ze;
-                    while ((ze = zis.getNextEntry()) != null) {
-                        if (ze.isDirectory()) continue;
-                        String name = ze.getName().replace('\\', '/');
-                        if (name.startsWith("/") || name.contains("..")) {
-                            throw new SecurityException("越界路径条目: " + name);
-                        }
-                        File out = new File(progRoot, name);
-                        if (!out.getCanonicalPath().startsWith(canonRoot)) {
-                            throw new SecurityException("路径逃逸: " + name);
-                        }
-                        File parent = out.getParentFile();
-                        if (parent != null && !parent.exists()) parent.mkdirs();
-                        try (FileOutputStream fos = new FileOutputStream(out)) {
-                            int n;
-                            while ((n = zis.read(buf)) > 0) {
-                                fos.write(buf, 0, n);
-                            }
-                        }
-                        count++;
-                    }
+            try (ParcelFileDescriptor file = getContentResolver().openFileDescriptor(zipUri, "r")) {
+                if (file == null) throw new IllegalStateException("无法打开所选文件");
+                String result;
+                synchronized (MainActivity.this) {
+                    LocalTavernService.EnvConfig cfg = localEnvs.get(envId);
+                    if (cfg == null || !canInstall(envId)) throw new IllegalStateException("请先停止环境");
+                    result = NativeCore.installStock(envId, cfg.programRoot.getPath(),
+                            installCache(), "{}", file.detachFd());
                 }
-                final int total = count;
-                runOnUiThread(() -> {
-                    Toast.makeText(this, "已导入 " + total + " 个文件，可点击启动", Toast.LENGTH_LONG).show();
-                    mgmtWebView.evaluateJavascript("if(document.getElementById('btnRefresh'))document.getElementById('btnRefresh').click();", null);
-                });
+                JSONObject response = new JSONObject(result);
+                if (!response.optBoolean("ok")) throw new IllegalStateException(
+                        response.getJSONObject("error").optString("message"));
+                runOnUiThread(() -> mgmtWebView.evaluateJavascript(
+                        "document.getElementById('btnRefresh')?.click()", null));
             } catch (Exception e) {
                 runOnUiThread(() -> Toast.makeText(this, "导入失败：" + e.getMessage(), Toast.LENGTH_LONG).show());
             }
-        }).start();
+        }, "st-offline").start();
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration config) {
+        super.onConfigurationChanged(config);
+        // uiMode changes do not recreate this activity. WebView's media query
+        // may follow the activity theme instead of the device configuration.
+        if (mgmtWebView != null) {
+            mgmtWebView.evaluateJavascript("window.dispatchEvent(new Event('systemthemechange'))", null);
+        }
     }
 
     @Override
@@ -455,8 +447,26 @@ public final class MainActivity extends Activity implements LocalTavernService.L
      */
     private final class TavernAndroidBridge {
         @JavascriptInterface
+        public boolean isSystemDark() {
+            return (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                    == Configuration.UI_MODE_NIGHT_YES;
+        }
+
+        @JavascriptInterface
         public String callApi(String method, String path, String bodyJson) {
             try {
+                if ("GET".equals(method) && "/api/v1/installer".equals(path)) {
+                    return NativeCore.installStatus(installCache());
+                }
+                if ("POST".equals(method) && path.startsWith("/api/v1/environments/") && path.endsWith("/install")) {
+                    String id = path.substring("/api/v1/environments/".length(), path.length() - "/install".length());
+                    synchronized (MainActivity.this) {
+                        LocalTavernService.EnvConfig cfg = localEnvs.get(id);
+                        if (cfg == null) return errJson("NOT_FOUND", "环境不存在");
+                        if (!canInstall(id)) return errJson("ENV_NOT_STOPPED", "请等待服务就绪并停止环境后再安装");
+                        return NativeCore.installStock(id, cfg.programRoot.getPath(), installCache(), bodyJson, -1);
+                    }
+                }
                 if ("GET".equals(method) && "/api/v1/environments".equals(path)) {
                     LocalTavernService.ServiceSnapshot snap = service != null ? service.getSnapshot() : null;
                     JSONObject envsObj = new JSONObject();
@@ -484,6 +494,8 @@ public final class MainActivity extends Activity implements LocalTavernService.L
                             rec.put("build_number", 1);
                             rec.put("data_root", cfg.dataRoot.getPath());
                             rec.put("state", st);
+                            rec.put("installed", new File(cfg.programRoot, "stock/server.js").isFile()
+                                    || new File(cfg.programRoot, "server.js").isFile());
                             rec.put("lan_shared", false);
                             if (stage != null) rec.put("task_stage", stage);
                             if (snap != null && cfg.envId.equals(snap.lastFailedEnvId) && snap.errorMessage != null) {
@@ -505,7 +517,7 @@ public final class MainActivity extends Activity implements LocalTavernService.L
                     String id = req.optString("env_id", "").trim();
                     String name = req.optString("display_name", "").trim();
                     int port = req.optInt("fixed_port", 28149);
-                    if (id.isEmpty() || name.isEmpty() || port < 1024 || port > 65535) {
+                    if (!id.matches("[A-Za-z0-9][A-Za-z0-9-]{0,59}") || name.isEmpty() || port < 1024 || port > 65535) {
                         return errJson("INVALID_ARGUMENT", "请填写有效的环境 ID、显示名称与端口");
                     }
                     synchronized (MainActivity.this) {
@@ -532,7 +544,10 @@ public final class MainActivity extends Activity implements LocalTavernService.L
                     }
                     if (cfg == null) return errJson("NOT_FOUND", "环境不存在：" + id);
                     if (service == null) return errJson("IO_ERROR", "本机服务尚未就绪");
-                    service.openOrSwitchTo(cfg, 15_000L);
+                    synchronized (MainActivity.this) {
+                        if (NativeCore.installing(id)) return errJson("CONFLICT", "正在安装酒馆，请等待完成");
+                        service.openOrSwitchTo(cfg, 15_000L);
+                    }
                     return new JSONObject().put("ok", true).toString();
                 }
 
@@ -548,6 +563,7 @@ public final class MainActivity extends Activity implements LocalTavernService.L
                         return errJson("ENV_NOT_STOPPED", "删除环境前须先停止运行");
                     }
                     synchronized (MainActivity.this) {
+                        if (NativeCore.installing(id)) return errJson("CONFLICT", "安装期间无法删除环境");
                         LocalTavernService.EnvConfig removed = localEnvs.remove(id);
                         if (removed == null) return errJson("NOT_FOUND", "环境不存在：" + id);
                         saveLocalEnvironments();

@@ -386,6 +386,79 @@ mod app {
         )
     }
 
+    fn install_cache(ctx: &DaemonCtx) -> PathBuf {
+        ctx.endpoint_path.with_file_name("st-cache")
+    }
+
+    fn install_bundle(
+        ctx: &Arc<DaemonCtx>,
+        id: &str,
+        body: &str,
+    ) -> Result<serde_json::Value, CoreError> {
+        use tavern_core::install::{Install, InstallOptions};
+        let opts: InstallOptions = serde_json::from_str(body)
+            .map_err(|_| CoreError::new(ErrorCode::InvalidJson, "安装参数错误"))?;
+        let offline = opts
+            .file
+            .map(|path| {
+                if !path.is_absolute()
+                    || !path
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .ends_with(".zip")
+                    || !path.is_file()
+                {
+                    return Err(CoreError::new(
+                        ErrorCode::InvalidEntryPath,
+                        "请选择本机 ZIP 文件。",
+                    ));
+                }
+                fs::File::open(path)
+                    .map_err(|_| CoreError::new(ErrorCode::IoError, "无法打开所选整包。"))
+            })
+            .transpose()?;
+        let env = ctx
+            .arbiter
+            .snapshot()
+            .environments
+            .remove(id)
+            .ok_or_else(|| CoreError::new(ErrorCode::EnvironmentNotFound, "找不到环境"))?;
+        let ticket = OperationRequest {
+            request_id: format!("install-{}", random_hex(6)),
+            target_env_id: Some(id.to_string()),
+            actor_id: "desktop".into(),
+            kind: OperationKind::BeginUpdate,
+        };
+        ctx.arbiter.execute(ticket)?;
+        let finish = |ctx: &DaemonCtx, id: &str| {
+            let req_id = format!("install-finish-{}", random_hex(6));
+            let _ = ctx.arbiter.execute(OperationRequest {
+                request_id: req_id.clone(),
+                target_env_id: Some(id.into()),
+                actor_id: "desktop".into(),
+                kind: OperationKind::MarkStopped,
+            });
+            ctx.persist(&req_id);
+        };
+        let worker = Arc::clone(ctx);
+        let id_copy = id.to_string();
+        let result = Install {
+            env_id: id.into(),
+            root: env.program_root.into(),
+            cache: install_cache(ctx),
+            target: TargetSpec::windows_x64(),
+            urls: opts.urls,
+            source: opts.source,
+            mirror: opts.mirror,
+            offline,
+        }
+        .start(move || finish(&worker, &id_copy));
+        if result.is_err() {
+            finish(ctx, id);
+        }
+        result
+    }
+
     fn handle_start(ctx: &Arc<DaemonCtx>, env_id: &str, body: &str) -> HttpResponse {
         let req_data: StartEnvReq = serde_json::from_str(body).unwrap_or(StartEnvReq {
             request_id: None,
@@ -943,9 +1016,34 @@ mod app {
                 "faults": *ctx.faults.lock().unwrap(),
                 "takeover": *ctx.takeover.lock().unwrap(),
             })),
-            ("GET", ["api", "v1", "environments"]) => json_ok(ctx.arbiter.snapshot()),
+            ("GET", ["api", "v1", "installer"]) => {
+                match tavern_core::install::status(&install_cache(ctx), &TargetSpec::windows_x64())
+                {
+                    Ok(info) => json_ok(info),
+                    Err(err) => json_err(500, "Internal Server Error", err),
+                }
+            }
+            ("POST", ["api", "v1", "environments", id, "install"]) => {
+                match install_bundle(ctx, id, req.body.trim_start_matches('\u{feff}')) {
+                    Ok(info) => json_ok(info),
+                    Err(err) => json_err(409, "Conflict", err),
+                }
+            }
+            ("GET", ["api", "v1", "environments"]) => {
+                let mut data = serde_json::json!(ctx.arbiter.snapshot());
+                if let Some(items) = data["environments"].as_object_mut() {
+                    for env in items.values_mut() {
+                        let root = PathBuf::from(env["program_root"].as_str().unwrap_or_default());
+                        env["installed"] = serde_json::json!(
+                            root.join("stock/server.js").is_file()
+                                || root.join("server.js").is_file()
+                        );
+                    }
+                }
+                json_ok(data)
+            }
             ("POST", ["api", "v1", "environments"]) => {
-                let parsed: CreateEnvReq =
+                let mut parsed: CreateEnvReq =
                     match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
                         Ok(v) => v,
                         Err(e) => {
@@ -956,6 +1054,22 @@ mod app {
                             )
                         }
                     };
+                if parsed.data_root.is_empty() && parsed.program_root.is_empty() {
+                    let id = &parsed.env_id;
+                    if id.is_empty()
+                        || id.len() > 60
+                        || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                    {
+                        return json_err(
+                            400,
+                            "Bad Request",
+                            CoreError::new(ErrorCode::PathInvalidChar, "环境 ID 无效"),
+                        );
+                    }
+                    let base_dir = ctx.endpoint_path.with_file_name("environments").join(id);
+                    parsed.data_root = base_dir.join("data").to_string_lossy().into_owned();
+                    parsed.program_root = base_dir.join("program").to_string_lossy().into_owned();
+                }
                 let rec = EnvironmentRecord {
                     env_id: parsed.env_id.clone(),
                     display_name: parsed.display_name,
@@ -1007,6 +1121,24 @@ mod app {
                     parsed.timeout_secs.unwrap_or(30),
                 ) {
                     Ok(val) => json_ok(val),
+                    Err(e) => json_err(409, "Conflict", e),
+                }
+            }
+            ("POST", ["api", "v1", "environments", env_id, "delete"]) => {
+                match ctx.arbiter.delete_environment(env_id) {
+                    Ok(removed) => {
+                        // Conservative delete: remove managed program directory only; preserve user data_root!
+                        let prog = PathBuf::from(&removed.program_root);
+                        if prog.is_dir() {
+                            let _ = fs::remove_dir_all(&prog);
+                        }
+                        ctx.persist(&format!("del-{env_id}"));
+                        json_ok(serde_json::json!({
+                            "env_id": env_id,
+                            "deleted": true,
+                            "data_root_preserved": removed.data_root,
+                        }))
+                    }
                     Err(e) => json_err(409, "Conflict", e),
                 }
             }

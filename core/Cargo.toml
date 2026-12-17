@@ -11,7 +11,7 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 serde.workspace = true
-serde_json.workspace = true
+
 sha2.workspace = true
 hex.workspace = true
 thiserror.workspace = true
@@ -22,6 +22,12 @@ zip.workspace = true
 chacha20poly1305.workspace = true
 pbkdf2.workspace = true
 hmac.workspace = true
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+fs2 = "0.4"
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
+serde_json = { workspace = true, features = ["preserve_order"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"

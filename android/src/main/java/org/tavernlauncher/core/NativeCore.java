@@ -14,6 +14,11 @@ public final class NativeCore {
 
     public static native String coreVersion();
 
+    public static native String installStatus(String cache);
+    public static native boolean installing(String id);
+    public static native String installStock(String id, String programRoot, String cache,
+            String options, int ownedFd);
+
     public static native String validateManifestJson(
             String manifestJson,
             String platform,

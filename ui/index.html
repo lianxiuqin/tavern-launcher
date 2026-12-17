@@ -1,118 +1,150 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN" data-theme="system">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Tavern Launcher</title>
-  <link rel="stylesheet" href="app.css" />
-</head>
-<body>
-  <div class="app-shell">
-    <aside class="sidebar">
-      <div class="brand">
-        <h1 data-i18n="brand.name">Tavern Launcher</h1>
-        <p data-i18n="brand.subtitle">原版 SillyTavern 1.19.1 管理器</p>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Tavern Launcher</title>
+    <link rel="icon" href="icon.svg" type="image/svg+xml" />
+    <link rel="alternate icon" href="favicon.ico" />
+    <link rel="stylesheet" href="app.css" />
+    <script defer src="art.js"></script>
+    <script defer src="app.js"></script>
+  </head>
+  <body>
+    <header>
+      <div class="frame head">
+        <div class="brand">
+          <svg viewBox="0 0 32 32" aria-hidden="true" shape-rendering="crispEdges">
+            <path fill="#3c281c" d="M2 5h3V2h7V0h6v2h6v3h2v5h5v13h-3v3h-5v4H4v-3H2z" />
+            <path fill="#e69426" d="M22 12h7v10h-2v2h-5z" />
+            <path fill="var(--panel)" d="M23 14h4v6h-2v2h-2z" />
+            <path fill="#f3a229" d="M5 10h15v17H5z" />
+            <path fill="#c36519" d="M16 11h4v15h-4zM5 24h15v3H5z" />
+            <path fill="#ffda63" d="M6 10h4v13H6zM12 12h2v11h-2z" />
+            <path fill="#fff3cd" d="M4 6h3V4h6V2h4v2h5v2h2v4h-5v4h-3v-4h-6v2H4z" />
+            <path fill="white" d="M6 6h5v2H6zM13 4h3v2h-3z" /></svg
+          >Tavern Launcher
+        </div>
+        <nav class="tabs" aria-label="主导航"></nav>
+        <div id="appearance"></div>
       </div>
-      <nav class="nav-list" aria-label="主导航">
-        <button class="nav-btn active" data-tab="environments" data-i18n="nav.environments">环境列表</button>
-        <button class="nav-btn" data-tab="devices" data-i18n="nav.devices">设备与局域网</button>
-        <button class="nav-btn" data-tab="faults" data-i18n="nav.faults">故障与诊断</button>
-        <button class="nav-btn" data-tab="settings" data-i18n="nav.settings">设置</button>
-      </nav>
-      <div class="sidebar-footer">
-        <div id="daemonStatusText">后台连接中…</div>
-        <div>Node.js 24.24.0 · ST 1.19.1</div>
-        <button id="btnGlobalExit" class="btn danger" data-i18n="tray.shutdown">停止全部环境并退出</button>
-      </div>
-    </aside>
+    </header>
 
-    <main class="main-area">
-      <div id="globalBanner" class="banner" style="display:none;"></div>
-
-      <!-- Environments Panel -->
-      <section id="panel-environments" class="panel active">
-        <div class="topbar">
-          <h2 data-i18n="nav.environments">环境列表</h2>
-          <div class="actions-row" style="margin-top:0;">
-            <button id="btnRefresh" class="btn">刷新状态</button>
-            <button id="btnToggleCreate" class="btn primary" data-i18n="env.create">新建空白 ST 环境</button>
+    <main class="frame">
+      <div role="alert" id="globalBanner" hidden></div>
+      <section id="panel-environments">
+        <div class="top split">
+          <div class="row">
+            <h1>我的环境</h1>
+            <span class="count" id="envCount">…</span>
+          </div>
+          <div class="controls">
+            <button
+              id="btnRefresh"
+              class="icon"
+              aria-label="刷新状态"
+              title="刷新状态"
+              data-icon="refresh"
+            ></button>
+            <button id="btnToggleCreate" class="primary" data-icon="plus" title="新建空白 ST 环境">
+              新建环境
+            </button>
           </div>
         </div>
-
-        <div id="createCard" class="card" style="display:none;">
-          <h3 style="margin:0 0 8px;">新建空白原版 ST 1.19.1 环境</h3>
-          <div class="form-grid">
-            <label class="field">环境标识（稳定 ID）<input id="newEnvId" placeholder="例如 st-main" /></label>
-            <label class="field">显示名称<input id="newEnvName" placeholder="例如 主酒馆" /></label>
-            <label class="field">固定端口（1024-65535）<input id="newEnvPort" type="number" value="8000" min="1024" max="65535" /></label>
-            <label class="field" id="dataDirField">数据目录（桌面可自选）<input id="newEnvDataDir" placeholder="例如 D:\TavernData\st-main" /></label>
-          </div>
-          <div class="actions-row">
-            <button id="btnSubmitCreate" class="btn primary">创建空白环境</button>
-            <button id="btnCancelCreate" class="btn">取消</button>
-          </div>
-        </div>
-
-        <div id="envList"></div>
+        <div id="envList" class="grid" aria-live="polite"></div>
       </section>
-
-      <!-- Devices & LAN Panel -->
-      <section id="panel-devices" class="panel">
-        <div class="topbar">
-          <h2 data-i18n="nav.devices">设备与局域网</h2>
-          <button id="btnNewInvite" class="btn primary" data-i18n="devices.new_invite">生成一次性配对二维码</button>
-        </div>
-        <div class="banner warn" data-i18n="devices.default_off">
-          局域网共享默认关闭；每个环境独立开关。首次配对使用短时一次性二维码，管理员权限默认不勾选。
-        </div>
-        <div id="deviceList" class="card">尚未配对远程设备。</div>
+      <section id="panel-devices" class="narrow" hidden>
+        <h1 class="top">设备与局域网</h1>
+        <div id="deviceList" class="panel"></div>
+        <p class="note" id="sharingNote"></p>
       </section>
-
-      <!-- Faults & Diagnostics Panel -->
-      <section id="panel-faults" class="panel">
-        <div class="topbar">
-          <h2 data-i18n="nav.faults">故障与诊断</h2>
-          <button id="btnPreviewDiag" class="btn primary" data-i18n="diagnostics.export">预览并导出脱敏诊断包</button>
-        </div>
-        <div class="banner" data-i18n="diagnostics.notice">
-          本机仅限量保留启动器版本、时间、任务阶段与脱敏错误记录。点击预览脱敏内容后再由您手动导出，绝不自动上传。
-        </div>
-        <div id="faultList" class="card">暂无故障记录。</div>
-        <pre id="diagPreview" class="code-box" style="display:none;"></pre>
-      </section>
-
-      <!-- Settings Panel -->
-      <section id="panel-settings" class="panel">
-        <div class="topbar">
-          <h2 data-i18n="nav.settings">设置</h2>
-        </div>
-        <div class="card">
-          <div class="form-grid">
-            <label class="field">界面主题
-              <select id="themeSelect">
-                <option value="system" data-i18n="theme.system">跟随系统</option>
-                <option value="light" data-i18n="theme.light">浅色模式</option>
-                <option value="dark" data-i18n="theme.dark">深色模式</option>
-              </select>
-            </label>
-            <label class="field">语言（预留 i18n）
-              <select id="localeSelect">
-                <option value="zh-CN">简体中文 (zh-CN)</option>
-              </select>
-            </label>
+      <section id="panel-faults" class="narrow" hidden>
+        <h1 class="top">故障与诊断</h1>
+        <div class="panel">
+          <div id="faultList"></div>
+          <div class="report">
+            <button class="secondary" id="btnPreviewDiag" data-icon="file">预览诊断报告</button>
           </div>
-          <p class="env-meta">内置固定运行时：Node.js 24.24.0 · 仅支持原版 SillyTavern 1.19.1</p>
-          <p style="font-size:0.85rem;color:var(--text-muted);" data-i18n="settings.update_note">
-            仅在您点击时检查更新；启动、开环境与后台等待均不自动联网检查。升级启动器不改变内置 Node.js 版本。
-          </p>
-          <div class="actions-row">
-            <button id="btnCheckLauncherUpdate" class="btn" data-i18n="settings.update_launcher">手动检查启动器更新</button>
+        </div>
+        <p class="note">诊断信息仅保存在本机，不会自动上传。</p>
+      </section>
+      <section id="panel-settings" class="narrow" hidden>
+        <h1 class="top">设置</h1>
+        <h3>外观</h3>
+        <div class="panel">
+          <div class="line appearance">
+            界面主题
+            <div id="themeSelect"></div>
+          </div>
+        </div>
+        <h3>版本信息</h3>
+        <div class="panel">
+          <div class="line">SillyTavern <span class="end">1.19.1</span></div>
+          <div class="line">内置 Node.js <span class="end">24.24.0</span></div>
+        </div>
+        <div id="desktopSettings" hidden>
+          <h3>后台服务</h3>
+          <div class="panel">
+            <button class="line danger" id="btnGlobalExit" data-icon="power">停止全部环境并退出</button>
           </div>
         </div>
       </section>
     </main>
-  </div>
-
-  <script src="app.js"></script>
-</body>
+    <footer>
+      <canvas id="hills" width="800" height="55" aria-hidden="true"></canvas
+      ><span id="daemonStatusText" role="status">正在连接本机服务…</span>
+    </footer>
+    <dialog id="modal" aria-labelledby="modalTitle"></dialog>
+    <template id="createCard">
+      <form>
+        <fieldset id="fields">
+          <label>显示名称<input id="newEnvName" required placeholder="例如 主酒馆" autofocus /></label>
+          <label
+            >环境 ID<input
+              id="newEnvId"
+              required
+              maxlength="60"
+              pattern="[A-Za-z0-9][A-Za-z0-9\-]{0,59}"
+              placeholder="例如 main"
+              autocapitalize="off"
+              spellcheck="false"
+          /></label>
+          <p>使用英文字母、数字或连字符，以字母或数字开头。</p>
+          <label
+            >固定端口<input id="newEnvPort" required type="number" min="1024" max="65535" value="8000"
+          /></label>
+          <label id="dataDirField"
+            >数据目录<input id="newEnvDataDir" placeholder="留空使用默认独立目录"
+          /></label>
+        </fieldset>
+        <label
+          >安装方式<select id="installMode">
+            <option value="online">在线安装 · 原版 1.19.1</option>
+            <option value="offline">离线导入 ST 整包</option>
+            <option value="custom">整包直链</option>
+            <option id="blankOption" value="blank">仅创建空白环境</option>
+          </select></label
+        >
+        <label id="sourceBox"
+          >下载源<select id="sourceChoice">
+            <option value="official">GitHub 官方优先</option>
+            <option value="mirror">GitClone 镜像优先</option>
+          </select></label
+        >
+        <fieldset id="customUrls" hidden disabled>
+          <label
+            >主下载地址<input type="url" required id="primaryUrl" placeholder="https://…/st-1.19.1.zip"
+          /></label>
+          <label>备用下载地址（选填）<input type="url" id="mirrorUrl" placeholder="https://…" /></label>
+        </fieldset>
+        <p id="createTip"></p>
+        <div class="row">
+          <button id="btnCancelCreate" type="button" class="secondary" data-act="cancel">取消</button>
+          <button id="btnSubmitCreate" class="primary" type="submit">创建并安装</button>
+        </div>
+      </form>
+    </template>
+    <div role="status" id="toast"></div>
+  </body>
 </html>
