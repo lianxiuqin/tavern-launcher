@@ -58,16 +58,20 @@ $kpInfo = (& $cliExe keygen "dev-rc-key-1" $kpFile | ConvertFrom-Json).data
 
 $stWork = Join-Path $privDir "st-bundles"
 New-Item -ItemType Directory -Force -Path $stWork | Out-Null
-& python (Join-Path $PSScriptRoot "pack_st_bundle.py") --stock-dir (Join-Path $ReplayRoot "stock") --out-dir $stWork --build-number 1 --key-id $kpInfo.key_id
+$rtLock = Join-Path $workspaceRoot "tools\launcher-replay\android\runtime-lock.json"
+& python (Join-Path $PSScriptRoot "pack_st_bundle.py") `
+    --st-repo $stRepo `
+    --stock-dir (Join-Path $ReplayRoot "stock") `
+    --out-dir $stWork `
+    --build-number 1 `
+    --key-id $kpInfo.key_id `
+    --cli $cliExe `
+    --keypair $kpFile `
+    --runtime-lock $rtLock
 if ($LASTEXITCODE -ne 0) { throw "pack_st_bundle.py failed" }
 
-foreach ($plat in @("win-x64", "android-arm64")) {
-    $zipName = "st-1.19.1-$plat-b1.zip"
-    $mfName = "st-1.19.1-$plat-b1.manifest.json"
-    $sigName = "st-1.19.1-$plat-b1.signed.json"
-    Copy-Item -Force (Join-Path $stWork $zipName) (Join-Path $pubDir $zipName)
-    & $cliExe sign-manifest (Join-Path $stWork $mfName) $kpFile (Join-Path $pubDir $sigName) | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sign-manifest failed for $plat" }
+foreach ($f in Get-ChildItem -LiteralPath $stWork -File | Where-Object { $_.Name -like "st-1.19.1-*.zip" -or $_.Name -like "st-1.19.1-*.signed.json" }) {
+    Copy-Item -Force $f.FullName (Join-Path $pubDir $f.Name)
 }
 
 Write-Host "=== [3/5] Bundle Licenses & User Guide ==="
