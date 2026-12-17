@@ -76,6 +76,7 @@ try {
     Copy-Item -Force (Join-Path $targetDir "x86_64-pc-windows-msvc\release\tavern_core.dll") (Join-Path $winOut "tavern_core.dll")
     Copy-Item -Force (Join-Path $targetDir "x86_64-pc-windows-msvc\release\tavern-cli.exe") (Join-Path $winOut "tavern-cli.exe")
     Copy-Item -Force (Join-Path $targetDir "x86_64-pc-windows-msvc\release\tavern-daemon.exe") (Join-Path $winOut "tavern-daemon.exe")
+    Copy-Item -Force (Join-Path $targetDir "x86_64-pc-windows-msvc\release\tavern-launcher.exe") (Join-Path $winOut "tavern-launcher.exe")
 
     Write-Output "=== [4/5] Build Android ARM64 (libtavern_core.so + tavern-cli, API 29+, 16KB aligned) ==="
     $env:CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER = $ndkClang
@@ -144,6 +145,13 @@ try {
         try {
             [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $apkWork "classes.dex"), "classes.dex", [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
             [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $soPath, "lib/arm64-v8a/libtavern_core.so", [System.IO.Compression.CompressionLevel]::NoCompression) | Out-Null
+            $uiRoot = Join-Path $launcherRoot "ui"
+            if (Test-Path -LiteralPath $uiRoot) {
+                foreach ($uf in Get-ChildItem -LiteralPath $uiRoot -Recurse -File) {
+                    $relUi = "assets/ui/" + $uf.FullName.Substring($uiRoot.Length + 1).Replace('\', '/')
+                    [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $uf.FullName, $relUi, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+                }
+            }
         } finally {
             $zip.Dispose()
         }
@@ -162,6 +170,7 @@ try {
         (Join-Path $winOut "tavern_core.dll"),
         (Join-Path $winOut "tavern-cli.exe"),
         (Join-Path $winOut "tavern-daemon.exe"),
+        (Join-Path $winOut "tavern-launcher.exe"),
         (Join-Path $andOut "libtavern_core.so"),
         (Join-Path $andOut "tavern-cli"),
         (Join-Path $andOut "tavern-launcher-dev-arm64-unsigned.apk")

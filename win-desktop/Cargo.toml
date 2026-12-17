@@ -1,0 +1,23 @@
+[package]
+name = "tavern-launcher"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tavern Launcher Windows desktop UI & native system tray shell (S07)"
+
+[[bin]]
+name = "tavern-launcher"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_LibraryLoader",
+] }

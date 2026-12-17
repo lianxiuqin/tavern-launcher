@@ -654,6 +654,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tavern-launcher"
+version = "0.1.0-dev.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "thiserror"
 version = "1.0.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"

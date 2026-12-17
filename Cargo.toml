@@ -4,6 +4,7 @@ members = [
     "core",
     "windows",
     "win-daemon",
+    "win-desktop",
 ]
 
 [workspace.package]
