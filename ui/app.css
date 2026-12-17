@@ -274,11 +274,15 @@ pre.code-box {
 }
 
 @media (max-width: 760px) {
-  .app-shell { grid-template-columns: 1fr; }
+  .app-shell {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto 1fr;
+  }
   .sidebar {
     border-right: none;
     border-bottom: 1px solid var(--border);
     padding: 14px;
+    gap: 10px;
   }
   .nav-list { flex-direction: row; overflow-x: auto; }
   .nav-btn { white-space: nowrap; padding: 8px 10px; font-size: 0.85rem; }

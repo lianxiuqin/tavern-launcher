@@ -7,11 +7,15 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.ServiceConnection;
+import android.content.res.Configuration;
+import android.graphics.Insets;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.IBinder;
 import android.view.View;
+import android.view.WindowInsets;
 import android.webkit.JavascriptInterface;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
@@ -33,11 +37,14 @@ import org.tavernlauncher.core.NativeCore;
 
 import java.io.ByteArrayInputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 /**
  * Tavern Launcher Android Activity (S07 Dual-Platform Shared UI + Isolated ST WebView).
@@ -53,6 +60,7 @@ import java.util.Map;
 public final class MainActivity extends Activity implements LocalTavernService.Listener {
     private static final String MGMT_ORIGIN = "https://ui.tavernlauncher.local";
     private static final int REQ_FILE_CHOOSER = 4101;
+    private static final int REQ_IMPORT_BUNDLE = 4102;
 
     private LocalTavernService service;
     private boolean bound;
@@ -65,6 +73,7 @@ public final class MainActivity extends Activity implements LocalTavernService.L
     private String loadedTavernOrigin;
     private AlertDialog timeoutDialog;
     private ValueCallback<Uri[]> pendingFileCallback;
+    private String pendingImportEnvId;
 
     private final Map<String, LocalTavernService.EnvConfig> localEnvs = new LinkedHashMap<>();
 
@@ -89,6 +98,24 @@ public final class MainActivity extends Activity implements LocalTavernService.L
         loadSavedLocalEnvironments();
 
         FrameLayout root = new FrameLayout(this);
+        boolean isDark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+        root.setBackgroundColor(isDark ? 0xFF141311 : 0xFFF6F4EF);
+        root.setFitsSystemWindows(false);
+        root.setOnApplyWindowInsetsListener((v, insets) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                Insets bars = insets.getInsets(
+                        WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            } else {
+                v.setPadding(
+                        insets.getSystemWindowInsetLeft(),
+                        insets.getSystemWindowInsetTop(),
+                        insets.getSystemWindowInsetRight(),
+                        insets.getSystemWindowInsetBottom());
+            }
+            return insets;
+        });
 
         // 1. Management WebView (shared zh-CN responsive UI from assets/ui/)
         mgmtWebView = new WebView(this);
@@ -141,7 +168,7 @@ public final class MainActivity extends Activity implements LocalTavernService.L
 
         LinearLayout bar = new LinearLayout(this);
         bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setPadding(16, 44, 16, 12);
+        bar.setPadding(12, 12, 12, 12);
 
         Button backBtn = new Button(this);
         backBtn.setText("← 管理界面");
@@ -244,7 +271,62 @@ public final class MainActivity extends Activity implements LocalTavernService.L
             Uri[] result = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
             pendingFileCallback.onReceiveValue(result);
             pendingFileCallback = null;
+        } else if (requestCode == REQ_IMPORT_BUNDLE) {
+            final String envId = pendingImportEnvId;
+            pendingImportEnvId = null;
+            if (resultCode == RESULT_OK && data != null && data.getData() != null && envId != null) {
+                unpackOfflineBundleAsync(envId, data.getData());
+            }
         }
+    }
+
+    private void unpackOfflineBundleAsync(String envId, Uri zipUri) {
+        LocalTavernService.EnvConfig cfg;
+        synchronized (this) {
+            cfg = localEnvs.get(envId);
+        }
+        if (cfg == null) return;
+        Toast.makeText(this, "正在解包 ST 1.19.1 整包，请稍候…", Toast.LENGTH_LONG).show();
+        new Thread(() -> {
+            try {
+                File progRoot = cfg.programRoot;
+                progRoot.mkdirs();
+                String canonRoot = progRoot.getCanonicalPath() + File.separator;
+                byte[] buf = new byte[65536];
+                int count = 0;
+                try (InputStream is = getContentResolver().openInputStream(zipUri);
+                     ZipInputStream zis = new ZipInputStream(is)) {
+                    ZipEntry ze;
+                    while ((ze = zis.getNextEntry()) != null) {
+                        if (ze.isDirectory()) continue;
+                        String name = ze.getName().replace('\\', '/');
+                        if (name.startsWith("/") || name.contains("..")) {
+                            throw new SecurityException("越界路径条目: " + name);
+                        }
+                        File out = new File(progRoot, name);
+                        if (!out.getCanonicalPath().startsWith(canonRoot)) {
+                            throw new SecurityException("路径逃逸: " + name);
+                        }
+                        File parent = out.getParentFile();
+                        if (parent != null && !parent.exists()) parent.mkdirs();
+                        try (FileOutputStream fos = new FileOutputStream(out)) {
+                            int n;
+                            while ((n = zis.read(buf)) > 0) {
+                                fos.write(buf, 0, n);
+                            }
+                        }
+                        count++;
+                    }
+                }
+                final int total = count;
+                runOnUiThread(() -> {
+                    Toast.makeText(this, "已导入 " + total + " 个文件，可点击启动", Toast.LENGTH_LONG).show();
+                    mgmtWebView.evaluateJavascript("if(document.getElementById('btnRefresh'))document.getElementById('btnRefresh').click();", null);
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(this, "导入失败：" + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        }).start();
     }
 
     @Override
@@ -388,6 +470,10 @@ public final class MainActivity extends Activity implements LocalTavernService.L
                                 else if (snap.state == LocalTavernService.State.STOPPING
                                         || snap.state == LocalTavernService.State.STOPPING_PREVIOUS) st = "stopping";
                                 stage = snap.stageDetail;
+                            } else if (snap != null && cfg.envId.equals(snap.targetEnvId)) {
+                                if (snap.state == LocalTavernService.State.SWITCH_PRECHECK
+                                        || snap.state == LocalTavernService.State.STARTING) st = "starting";
+                                stage = snap.stageDetail;
                             }
                             JSONObject rec = new JSONObject();
                             rec.put("env_id", cfg.envId);
@@ -400,6 +486,11 @@ public final class MainActivity extends Activity implements LocalTavernService.L
                             rec.put("state", st);
                             rec.put("lan_shared", false);
                             if (stage != null) rec.put("task_stage", stage);
+                            if (snap != null && cfg.envId.equals(snap.lastFailedEnvId) && snap.errorMessage != null) {
+                                rec.put("last_failure", new JSONObject()
+                                        .put("stage", "local_service")
+                                        .put("message", snap.errorMessage));
+                            }
                             envsObj.put(cfg.envId, rec);
                         }
                     }
@@ -450,6 +541,22 @@ public final class MainActivity extends Activity implements LocalTavernService.L
                     return new JSONObject().put("ok", true).toString();
                 }
 
+                if ("POST".equals(method) && path.startsWith("/api/v1/environments/") && path.endsWith("/delete")) {
+                    String id = path.substring("/api/v1/environments/".length(), path.length() - "/delete".length());
+                    LocalTavernService.ServiceSnapshot snap = service != null ? service.getSnapshot() : null;
+                    if (snap != null && id.equals(snap.activeEnvId) && snap.state != LocalTavernService.State.STOPPED) {
+                        return errJson("ENV_NOT_STOPPED", "删除环境前须先停止运行");
+                    }
+                    synchronized (MainActivity.this) {
+                        LocalTavernService.EnvConfig removed = localEnvs.remove(id);
+                        if (removed == null) return errJson("NOT_FOUND", "环境不存在：" + id);
+                        saveLocalEnvironments();
+                        // Conservative: remove program directory only; keep data directory unless explicitly cleaned
+                        deleteRecursiveQuiet(removed.programRoot);
+                    }
+                    return new JSONObject().put("ok", true).toString();
+                }
+
                 if ("GET".equals(method) && "/api/v1/faults".equals(path)) {
                     JSONObject data = new JSONObject().put("faults", new JSONArray());
                     return new JSONObject().put("ok", true).put("data", data).toString();
@@ -469,6 +576,28 @@ public final class MainActivity extends Activity implements LocalTavernService.L
         @JavascriptInterface
         public void openTavern(String envId, String origin) {
             runOnUiThread(() -> openTavernView("酒馆 · " + envId, origin));
+        }
+
+        @JavascriptInterface
+        public void importOfflineBundle(String envId) {
+            runOnUiThread(() -> {
+                pendingImportEnvId = envId;
+                Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                intent.addCategory(Intent.CATEGORY_OPENABLE);
+                intent.setType("application/zip");
+                startActivityForResult(intent, REQ_IMPORT_BUNDLE);
+            });
+        }
+
+        private void deleteRecursiveQuiet(File f) {
+            if (f == null || !f.exists()) return;
+            if (f.isDirectory()) {
+                File[] children = f.listFiles();
+                if (children != null) {
+                    for (File c : children) deleteRecursiveQuiet(c);
+                }
+            }
+            f.delete();
         }
 
         private String errJson(String code, String msg) {

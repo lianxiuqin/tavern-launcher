@@ -92,9 +92,8 @@
           ${!isRunning ? `<button class="btn primary" data-act="start" data-id="${escapeHtml(env.env_id)}">启动</button>` : ''}
           ${isRunning ? `<button class="btn primary" data-act="open" data-origin="${escapeHtml(origin)}" data-id="${escapeHtml(env.env_id)}">打开酒馆</button>` : ''}
           ${isRunning ? `<button class="btn" data-act="stop" data-id="${escapeHtml(env.env_id)}">停止</button>` : ''}
-          <button class="btn" data-act="share" data-id="${escapeHtml(env.env_id)}" data-next="${!env.lan_shared}">
-            ${env.lan_shared ? "关闭局域网共享" : "开启局域网共享"}
-          </button>
+          ${isAndroid && isStopped ? `<button class="btn" data-act="import-bundle" data-id="${escapeHtml(env.env_id)}">离线导入 ST 整包</button>` : ''}
+          ${!isAndroid ? `<button class="btn" data-act="share" data-id="${escapeHtml(env.env_id)}" data-next="${!env.lan_shared}">${env.lan_shared ? "关闭局域网共享" : "开启局域网共享"}</button>` : ''}
           <button class="btn" data-act="files" data-id="${escapeHtml(env.env_id)}" ${!isStopped ? "disabled title='停服后方可修改文件'" : ""}>文件管理</button>
           <button class="btn danger" data-act="delete" data-id="${escapeHtml(env.env_id)}" ${!isStopped ? "disabled title='停服后方可删除'" : ""}>删除</button>
         </div>
@@ -117,6 +116,12 @@
       }
       document.getElementById("daemonStatusText").textContent = isAndroid ? "Android 本机服务已连接" : "桌面独立后台在线";
       renderEnvironments(envRes.data);
+      const envsArr = Object.values((envRes.data && envRes.data.environments) || {});
+      const anyStarting = envsArr.some((e) => e.state === "starting" || e.state === "stopping");
+      const bannerEl = document.getElementById("globalBanner");
+      if (!anyStarting && bannerEl && bannerEl.textContent.startsWith("正在启动")) {
+        showBanner("");
+      }
 
       const faultRes = await api("GET", "/api/v1/faults");
       if (faultRes.ok && faultRes.data) {
@@ -191,6 +196,11 @@
       }
       return;
     }
+    if (act === "import-bundle" && isAndroid) {
+      showBanner("请选择已签名的原版 ST 1.19.1 整包 (.zip) 进行离线导入…", "warn");
+      window.TavernAndroidBridge.importOfflineBundle(id);
+      return;
+    }
     if (act === "files") {
       if (confirm(i18n["disclaimer.files"] || "修改环境文件前请确认免责声明，仅在停服后执行。")) {
         showBanner("已确认文件管理免责声明（目标环境：" + id + "，停服校验通过）", "warn");
@@ -198,14 +208,18 @@
       return;
     }
     if (act === "delete") {
-      confirm(i18n["warning.delete"] || "删除前请确认您已备份数据。");
+      if (confirm(i18n["warning.delete"] || "删除前请确认您已备份数据。")) {
+        const r = await api("POST", `/api/v1/environments/${id}/delete`, {});
+        if (!r.ok) showBanner(r.error ? r.error.message : "删除失败", "error");
+        else { showBanner("已移除环境配置（未明确删除的数据目录已保守保留）", "warn"); refreshAll(); }
+      }
       return;
     }
     if (act === "start") {
       showBanner("正在启动 " + id + "（首次启动需前端编译，请耐心等待）…", "warn");
       const r = await api("POST", `/api/v1/environments/${id}/start`, {});
       if (!r.ok) showBanner(r.error ? r.error.message : "启动失败", "error");
-      else showBanner("");
+      else if (!isAndroid) showBanner("");
       refreshAll();
     } else if (act === "stop") {
       const r = await api("POST", `/api/v1/environments/${id}/stop`, {});

@@ -105,6 +105,7 @@ public final class LocalTavernService extends Service {
         public final String origin;
         public final String stageDetail;
         public final String errorMessage;
+        public final String lastFailedEnvId;
 
         ServiceSnapshot(
                 State state,
@@ -116,7 +117,8 @@ public final class LocalTavernService extends Service {
                 int activePort,
                 String origin,
                 String stageDetail,
-                String errorMessage) {
+                String errorMessage,
+                String lastFailedEnvId) {
             this.state = state;
             this.activeEnvId = activeEnvId;
             this.activeDisplayName = activeDisplayName;
@@ -127,6 +129,7 @@ public final class LocalTavernService extends Service {
             this.origin = origin;
             this.stageDetail = stageDetail;
             this.errorMessage = errorMessage;
+            this.lastFailedEnvId = lastFailedEnvId;
         }
     }
 
@@ -154,6 +157,7 @@ public final class LocalTavernService extends Service {
     private String activeWorkDir = "";
     private String stageDetail = "空闲";
     private String lastError = null;
+    private String lastFailedEnvId = null;
 
     @Override
     public void onCreate() {
@@ -215,7 +219,8 @@ public final class LocalTavernService extends Service {
                     activeEnv != null ? activeEnv.fixedPort : 0,
                     activeEnv != null ? activeEnv.origin() : null,
                     stageDetail,
-                    lastError);
+                    lastError,
+                    lastFailedEnvId);
         }
     }
 
@@ -246,6 +251,7 @@ public final class LocalTavernService extends Service {
                 currentState = State.SWITCH_PRECHECK;
                 stageDetail = "正在预检目标环境：" + target.displayName;
                 lastError = null;
+                lastFailedEnvId = null;
                 notifyListenerLocked();
             }
 
@@ -402,11 +408,22 @@ public final class LocalTavernService extends Service {
             };
             for (String name : libs) {
                 File link = new File(rtLinks, name);
-                if (!Files.isSymbolicLink(link.toPath())) {
-                    Os.symlink(new File(nativeLibDir, name + ".so").getPath(), link.getPath());
-                }
+                // Always refresh symlink because Android assigns a new random /data/app/~~... dir on every install/upgrade
+                Files.deleteIfExists(link.toPath());
+                Os.symlink(new File(nativeLibDir, name + ".so").getPath(), link.getPath());
             }
             target.dataRoot.mkdirs();
+            if (!target.configFile.isFile()) {
+                File defaultCfg = new File(workDir, "default/config.yaml");
+                if (defaultCfg.isFile()) {
+                    String raw = new String(Files.readAllBytes(defaultCfg.toPath()), java.nio.charset.StandardCharsets.UTF_8);
+                    String sanitized = raw
+                            .replace("autoUpdate: true", "autoUpdate: false")
+                            .replace("autoDownload: true", "autoDownload: false")
+                            .replace("enableServerPluginsAutoUpdate: true", "enableServerPluginsAutoUpdate: false");
+                    Files.write(target.configFile.toPath(), sanitized.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }
+            }
 
             JSONObject req = new JSONObject();
             req.put("node_exe", nodeBin.getPath());
@@ -570,6 +587,9 @@ public final class LocalTavernService extends Service {
 
     private void failSwitch(String message) {
         synchronized (lock) {
+            lastFailedEnvId = pendingTargetEnv != null
+                    ? pendingTargetEnv.envId
+                    : (activeEnv != null ? activeEnv.envId : null);
             pendingTargetEnv = null;
             lastError = message;
             currentState = (activePid > 0 && NativeCore.isProcessOwned(activePid, activeWorkDir))
