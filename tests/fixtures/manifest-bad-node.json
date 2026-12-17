@@ -1,0 +1,18 @@
+{
+  "format_version": 1,
+  "app_id": "sillytavern",
+  "variant": "stock",
+  "st_version": "1.19.1",
+  "build_number": 1,
+  "platform": "windows",
+  "arch": "x64",
+  "node_version": "22.14.0",
+  "entry": "stock/server.js",
+  "download_size": 10485760,
+  "extracted_size": 41943040,
+  "package_bytes": 10485760,
+  "files_digest_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+  "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+  "signature_algorithm": "ed25519",
+  "key_id": "dev-test-key-01"
+}

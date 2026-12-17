@@ -1,0 +1,20 @@
+[package]
+name = "tavern-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform shared management core for Tavern Launcher (Windows x64 & Android ARM64)"
+
+[lib]
+name = "tavern_core"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

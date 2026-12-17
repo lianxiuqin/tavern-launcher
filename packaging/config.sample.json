@@ -1,0 +1,13 @@
+{
+  "launcher_name": "Tavern Launcher",
+  "locale": "zh-CN",
+  "theme": "system",
+  "fixed_node_version": "24.24.0",
+  "supported_st_version": "1.19.1",
+  "auto_check_updates": false,
+  "lan_sharing_default": false,
+  "update_channels": {
+    "primary": "UNSET_PENDING_RELEASE_REGISTRY",
+    "cn_mirror": "UNSET_PENDING_RELEASE_REGISTRY"
+  }
+}

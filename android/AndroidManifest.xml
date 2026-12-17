@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="org.tavernlauncher.dev"
+    android:versionCode="1"
+    android:versionName="0.1.0-dev.1">
+
+    <!-- Android 10 (API 29) lower bound, targeting Android 15 (API 35) -->
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
+
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Release-oriented shell: debuggable=false, cleartext globally disabled -->
+    <application
+        android:label="Tavern Launcher (Dev Shell)"
+        android:allowBackup="false"
+        android:usesCleartextTraffic="false"
+        android:extractNativeLibs="true">
+        <activity
+            android:name="org.tavernlauncher.app.MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

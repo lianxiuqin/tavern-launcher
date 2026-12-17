@@ -1,0 +1,14 @@
+[package]
+name = "tavern-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tavern Launcher native shell & cross-platform verification runner"
+
+[[bin]]
+name = "tavern-cli"
+path = "src/main.rs"
+
+[dependencies]
+tavern-core = { path = "../core" }
+serde_json.workspace = true

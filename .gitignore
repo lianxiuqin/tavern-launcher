@@ -1,0 +1,30 @@
+# Build outputs
+/target/
+/dist/
+/out/
+/build/
+*.apk
+*.idsig
+*.exe
+*.dll
+*.so
+*.pdb
+*.lib
+*.exp
+*.class
+*.dex
+
+# Secrets, keys, and local test artifacts (NEVER commit)
+*.p12
+*.jks
+*.keystore
+*.pem
+*.key
+*.pfx
+*.env
+.env.*
+scratch/
+local-config.json
+private-evidence/
+__pycache__/
+*.pyc
