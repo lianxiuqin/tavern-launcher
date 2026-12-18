@@ -55,9 +55,16 @@
         <div id="envList" class="grid" aria-live="polite"></div>
       </section>
       <section id="panel-devices" class="narrow" hidden>
-        <h1 class="top">设备与局域网</h1>
-        <div id="deviceList" class="panel"></div>
-        <p class="note" id="sharingNote"></p>
+        <div id="deviceMainView">
+          <div class="top split">
+            <h1 id="devicesTitle">设备与局域网</h1>
+            <div class="controls" id="deviceActions"></div>
+          </div>
+          <div id="devicePendingBox" hidden></div>
+          <div id="deviceList" class="panel"></div>
+          <p class="note" id="sharingNote"></p>
+        </div>
+        <div id="remotePcView" hidden></div>
       </section>
       <section id="panel-faults" class="narrow" hidden>
         <h1 class="top">故障与诊断</h1>
@@ -77,6 +84,16 @@
             界面主题
             <div id="themeSelect"></div>
           </div>
+        </div>
+        <div id="androidSettings" hidden>
+          <h3>酒馆查看方式</h3>
+          <div class="panel">
+            <div class="line appearance">
+              默认打开方式
+              <div id="openModeSelect"></div>
+            </div>
+          </div>
+          <p class="note">选择“系统浏览器”将通过手机浏览器打开酒馆（推荐 Chrome / Edge，完整支持二次渲染扩展）。</p>
         </div>
         <h3>版本信息</h3>
         <div class="panel">
@@ -128,8 +145,8 @@
         >
         <label id="sourceBox"
           >下载源<select id="sourceChoice">
-            <option value="official">GitHub 官方优先</option>
-            <option value="mirror">GitClone 镜像优先</option>
+            <option value="official">GitHub 官方优先（慢/失败自动切镜像）</option>
+            <option value="mirror">国内加速镜像优先（EdgeOne / CDN / GH-Proxy）</option>
           </select></label
         >
         <fieldset id="customUrls" hidden disabled>

@@ -39,6 +39,7 @@ struct Progress {
     rate: u64,
     attempt: usize,
     error: Option<String>,
+    notice: Option<String>,
     cached: bool,
 }
 static JOB: Mutex<Option<Progress>> = Mutex::new(None);
@@ -288,17 +289,63 @@ fn init_tls() {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
+
+#[derive(Clone, Copy)]
+pub(super) struct DownloadPolicy {
+    pub connect_timeout: Duration,
+    pub response_timeout: Duration,
+    pub read_timeout: Duration,
+    pub min_rate_bps: Option<u64>,
+    pub warmup: Duration,
+    pub window: Duration,
+}
+
+impl Default for DownloadPolicy {
+    fn default() -> Self {
+        Self {
+            connect_timeout: Duration::from_secs(12),
+            response_timeout: Duration::from_secs(25),
+            read_timeout: Duration::from_secs(30),
+            min_rate_bps: None,
+            warmup: Duration::from_secs(5),
+            window: Duration::from_secs(5),
+        }
+    }
+}
+
+pub(super) enum DownloadError {
+    Slow { avg_bps: u64, message: String },
+    Failed(String),
+}
+
+impl DownloadError {
+    pub(super) fn message(self) -> String {
+        match self {
+            Self::Slow { message, .. } | Self::Failed(message) => message,
+        }
+    }
+}
+
 fn download(url: &str, path: &Path, total: u64) -> Result<(), String> {
-    let secure = validate_url(url).map_err(|e| e.message)?;
+    download_with_policy(url, path, total, DownloadPolicy::default()).map_err(|e| e.message())
+}
+
+pub(super) fn download_with_policy(
+    url: &str,
+    path: &Path,
+    total: u64,
+    policy: DownloadPolicy,
+) -> Result<(), DownloadError> {
+    let secure = validate_url(url).map_err(|e| DownloadError::Failed(e.message))?;
     init_tls();
     let mut builder = ureq::Agent::config_builder()
         .https_only(secure)
         .max_redirects(if secure { 6 } else { 0 })
         .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(12)))
-        .timeout_resolve(Some(Duration::from_secs(12)))
-        .timeout_recv_response(Some(Duration::from_secs(25)))
-        .timeout_per_read(Some(Duration::from_secs(30)));
+        .timeout_connect(Some(policy.connect_timeout))
+        .timeout_resolve(Some(policy.connect_timeout))
+        .timeout_recv_response(Some(policy.response_timeout))
+        .timeout_per_read(Some(policy.read_timeout));
     if !secure {
         builder = builder.proxy(None);
     }
@@ -308,85 +355,162 @@ fn download(url: &str, path: &Path, total: u64) -> Result<(), String> {
         return Ok(());
     }
     if offset > total {
-        offset = 0
+        offset = 0;
     }
-    progress(|j| {
-        j.phase = "connecting";
-        j.received = offset;
-        j.rate = 0;
-    });
-    let mut req = agent.get(url).header("Accept-Encoding", "identity");
-    if offset > 0 {
-        req = req.header("Range", format!("bytes={offset}-"))
-    }
-    let mut res = req
-        .call()
-        .map_err(|_| "连接超时或 HTTPS 连接失败。".to_string())?;
-    match res.status().as_u16() {
-        200 => offset = 0,
-        206 => {
-            let expected = format!("bytes {}-{}/{}", offset, total - 1, total);
-            if res
-                .headers()
-                .get("Content-Range")
-                .and_then(|v| v.to_str().ok())
-                != Some(expected.as_str())
-            {
-                return Err("服务器返回的续传范围不符。".into());
+
+    for range_try in 0..2 {
+        progress(|j| {
+            j.phase = "connecting";
+            j.received = offset;
+            j.rate = 0;
+        });
+        let mut req = agent.get(url).header("Accept-Encoding", "identity");
+        if offset > 0 {
+            req = req.header("Range", format!("bytes={offset}-"));
+        }
+        let mut res = req
+            .call()
+            .map_err(|_| DownloadError::Failed("连接超时或 HTTPS 连接失败。".to_string()))?;
+        match res.status().as_u16() {
+            200 => offset = 0,
+            206 => {
+                let expected = format!("bytes {}-{}/{}", offset, total - 1, total);
+                if res
+                    .headers()
+                    .get("Content-Range")
+                    .and_then(|v| v.to_str().ok())
+                    != Some(expected.as_str())
+                {
+                    if range_try == 0 && offset > 0 {
+                        let _ = fs::remove_file(path);
+                        offset = 0;
+                        continue;
+                    }
+                    return Err(DownloadError::Failed("服务器返回的续传范围不符。".into()));
+                }
+            }
+            416 if range_try == 0 && offset > 0 => {
+                let _ = fs::remove_file(path);
+                offset = 0;
+                continue;
+            }
+            416 => {
+                let _ = fs::remove_file(path);
+                return Err(DownloadError::Failed("服务器拒绝续传，将从头重试。".into()));
+            }
+            code => {
+                return Err(DownloadError::Failed(format!("服务器返回 HTTP {code}。")));
             }
         }
-        416 => {
-            let _ = fs::remove_file(path);
-            return Err("服务器拒绝续传，将从头重试。".into());
+        if let Some(size) = res.headers().get("Content-Length") {
+            let len = size.to_str().ok().and_then(|s| s.parse::<u64>().ok());
+            if len != Some(total - offset) {
+                return Err(DownloadError::Failed(
+                    "文件大小不符，请确认链接指向正确安装包。".into(),
+                ));
+            }
         }
-        code => return Err(format!("服务器返回 HTTP {code}。")),
+        let mut out = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(offset == 0)
+            .append(offset > 0)
+            .open(path)
+            .map_err(|e| DownloadError::Failed(storage(e).message))?;
+        phase("downloading");
+        return copy_stream_with_policy(
+            &mut res.body_mut().as_reader(),
+            &mut out,
+            offset,
+            total,
+            policy,
+        );
     }
-    if let Some(size) = res.headers().get("Content-Length") {
-        let len = size.to_str().ok().and_then(|s| s.parse::<u64>().ok());
-        if len != Some(total - offset) {
-            return Err("文件大小不符，请确认链接指向 b1 整包 ZIP。".into());
-        }
-    }
-    let mut out = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(offset == 0)
-        .append(offset > 0)
-        .open(path)
-        .map_err(|e| storage(e).message)?;
-    phase("downloading");
-    copy_stream(&mut res.body_mut().as_reader(), &mut out, offset, total)
-        .map_err(|e| format!("传输中断或写入失败（{}）。", e.kind()))
+    Err(DownloadError::Failed("续传协商失败。".into()))
 }
 
-fn copy_stream(
+fn copy_stream(input: &mut impl Read, out: &mut File, received: u64, total: u64) -> io::Result<()> {
+    copy_stream_with_policy(input, out, received, total, DownloadPolicy::default()).map_err(|e| {
+        match e {
+            DownloadError::Slow { .. } => io::Error::new(io::ErrorKind::TimedOut, "low speed"),
+            DownloadError::Failed(msg) => io::Error::other(msg),
+        }
+    })
+}
+
+fn copy_stream_with_policy(
     input: &mut impl Read,
     out: &mut File,
     mut received: u64,
     total: u64,
-) -> io::Result<()> {
+    policy: DownloadPolicy,
+) -> Result<(), DownloadError> {
     let mut buffer = vec![0; 128 * 1024];
     let begin = Instant::now();
     let start = received;
+    let mut window_start: Option<Instant> = None;
+    let mut window_bytes: u64 = 0;
     loop {
-        let n = input.read(&mut buffer)?;
+        let n = input
+            .read(&mut buffer)
+            .map_err(|e| DownloadError::Failed(format!("传输中断或写入失败（{}）。", e.kind())))?;
         if n == 0 {
             break;
         }
         if received + n as u64 > total {
-            return Err(io::ErrorKind::InvalidData.into());
+            return Err(DownloadError::Failed(
+                "传输中断或写入失败（invalid data）。".into(),
+            ));
         }
-        out.write_all(&buffer[..n])?;
+        out.write_all(&buffer[..n])
+            .map_err(|e| DownloadError::Failed(format!("传输中断或写入失败（{}）。", e.kind())))?;
         received += n as u64;
+        let now = Instant::now();
+        let elapsed = now.duration_since(begin);
+        let overall_bps = ((received - start) as f64 / elapsed.as_secs_f64().max(0.1)) as u64;
         progress(|j| {
             j.received = received;
-            j.rate = ((received - start) as f64 / begin.elapsed().as_secs_f64().max(0.1)) as u64;
+            j.rate = overall_bps;
         });
+
+        if let Some(min_bps) = policy.min_rate_bps {
+            if elapsed >= policy.warmup {
+                match window_start {
+                    None => {
+                        window_start = Some(now);
+                        window_bytes = n as u64;
+                    }
+                    Some(ws) => {
+                        window_bytes += n as u64;
+                        let win_elapsed = now.duration_since(ws);
+                        if win_elapsed >= policy.window {
+                            let win_bps =
+                                (window_bytes as f64 / win_elapsed.as_secs_f64().max(0.1)) as u64;
+                            if win_bps < min_bps && received < total {
+                                let _ = out.sync_data();
+                                return Err(DownloadError::Slow {
+                                    avg_bps: win_bps.max(1),
+                                    message: format!(
+                                        "当前节点速率过低（{} KB/s），准备切换加速节点。",
+                                        win_bps / 1024
+                                    ),
+                                });
+                            }
+                            window_start = Some(now);
+                            window_bytes = 0;
+                        }
+                    }
+                }
+            }
+        }
     }
     if received != total {
-        return Err(io::ErrorKind::UnexpectedEof.into());
+        return Err(DownloadError::Failed(
+            "传输中断或写入失败（unexpected end of file）。".into(),
+        ));
     }
     out.sync_all()
+        .map_err(|e| DownloadError::Failed(format!("刷盘失败（{}）。", e.kind())))
 }
 
 #[cfg(test)]

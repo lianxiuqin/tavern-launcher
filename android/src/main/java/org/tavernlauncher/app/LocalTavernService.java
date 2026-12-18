@@ -28,10 +28,18 @@ import java.net.InetAddress;
 import java.net.Proxy;
 import java.net.ServerSocket;
 import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.security.KeyStore;
+import java.security.cert.X509Certificate;
+import java.util.Base64;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
+import javax.net.ssl.X509TrustManager;
 
 /**
  * Dedicated Android local SillyTavern service (S06).
@@ -425,11 +433,18 @@ public final class LocalTavernService extends Service {
                 }
             }
 
+            File caBundleFile = new File(rtLinks, "cacert.pem");
+            boolean hasCaBundle = exportSystemCaBundle(caBundleFile);
+
             JSONObject req = new JSONObject();
             req.put("node_exe", nodeBin.getPath());
             req.put("working_dir", workDir.getPath());
 
             JSONArray argv = new JSONArray();
+            // Bundled Android Node (Termux build) defaults to OpenSSL's nonexistent
+            // /data/data/com.termux/files/usr/etc/tls/cert.pem; force Node's built-in
+            // Mozilla root CA store so outbound HTTPS to AI providers works on all devices.
+            argv.put("--use-bundled-ca");
             argv.put("server.js");
             argv.put("--listen=false");
             argv.put("--browserLaunchEnabled=false");
@@ -445,6 +460,10 @@ public final class LocalTavernService extends Service {
             envPairs.put(new JSONArray().put("LD_LIBRARY_PATH").put(nativeLibDir.getPath() + ":" + rtLinks.getPath()));
             envPairs.put(new JSONArray().put("HOME").put(getFilesDir().getPath()));
             envPairs.put(new JSONArray().put("TMPDIR").put(getCacheDir().getPath()));
+            envPairs.put(new JSONArray().put("NODE_OPTIONS").put("--use-bundled-ca"));
+            if (hasCaBundle) {
+                envPairs.put(new JSONArray().put("SSL_CERT_FILE").put(caBundleFile.getPath()));
+            }
             req.put("env_pairs", envPairs);
             req.put("log_file_path", new File(target.programRoot, "server.log").getPath());
 
@@ -488,6 +507,44 @@ public final class LocalTavernService extends Service {
         } catch (Exception e) {
             Log.e(TAG, "Failed to start local ST", e);
             failSwitch("启动异常：" + e.getMessage());
+        }
+    }
+
+    /**
+     * Exports Android's system/default trusted root CAs into a single PEM bundle for
+     * OpenSSL (`SSL_CERT_FILE`) as a fallback alongside Node's `--use-bundled-ca`.
+     */
+    private static boolean exportSystemCaBundle(File outPem) {
+        try {
+            TrustManagerFactory tmf = TrustManagerFactory.getInstance(
+                    TrustManagerFactory.getDefaultAlgorithm());
+            tmf.init((KeyStore) null);
+            StringBuilder pem = new StringBuilder(128 * 1024);
+            Base64.Encoder encoder = Base64.getMimeEncoder(64, new byte[]{'\n'});
+            int count = 0;
+            for (TrustManager tm : tmf.getTrustManagers()) {
+                if (!(tm instanceof X509TrustManager)) {
+                    continue;
+                }
+                X509Certificate[] issuers = ((X509TrustManager) tm).getAcceptedIssuers();
+                if (issuers == null) {
+                    continue;
+                }
+                for (X509Certificate cert : issuers) {
+                    pem.append("-----BEGIN CERTIFICATE-----\n");
+                    pem.append(encoder.encodeToString(cert.getEncoded()));
+                    pem.append("\n-----END CERTIFICATE-----\n");
+                    count++;
+                }
+            }
+            if (count == 0) {
+                return false;
+            }
+            Files.write(outPem.toPath(), pem.toString().getBytes(StandardCharsets.US_ASCII));
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "Failed to export Android system CA bundle (falling back to --use-bundled-ca only)", e);
+            return false;
         }
     }
 

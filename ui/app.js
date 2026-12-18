@@ -46,6 +46,8 @@
     trash: "M3 6h18M9 6V3h6v3m-10 0 1 15h12l1-15M10 10v7m4-7v7",
     edit: "M4 16 17 3l4 4-13 13-5 1zM14 6l4 4",
     file: "M6 3h8l5 5v13H5V3zM14 3v6h5M9 13h6m-6 4h5",
+    qr: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h-3zM18 18h3v3h-3zM14 20h2m4-6h1",
+    back: "M15 18l-6-6 6-6",
   };
   const $ = (s) => document.querySelector(s);
   const icon = (k) =>
@@ -66,6 +68,24 @@
       .replaceAll('"', "&quot;");
   const pages = { environments: "环境", devices: "设备", faults: "诊断", settings: "设置" };
   const modes = { system: "跟随系统", light: "浅色", dark: "深色" };
+  const openModes = { webview: "内置视图", browser: "系统浏览器" };
+  const openModeControl = () =>
+    '<div class="theme" role="group" aria-label="默认打开方式">' +
+    Object.entries(openModes)
+      .map(
+        ([v, n]) =>
+          '<button data-open-mode="' + v + '" aria-label="' + n + '" title="' + n + '"><span>' + n + "</span></button>",
+      )
+      .join("") +
+    "</div>";
+  let androidOpenMode = "webview";
+  function applyOpenMode(v) {
+    if (!Object.prototype.hasOwnProperty.call(openModes, v)) v = "webview";
+    androidOpenMode = v;
+    document
+      .querySelectorAll("[data-open-mode]")
+      .forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.openMode === v)));
+  }
   const media = matchMedia("(prefers-color-scheme: dark)"),
     root = document.documentElement;
   const theme = () =>
@@ -102,6 +122,15 @@
   $("#appearance").innerHTML = theme();
   $("#themeSelect").innerHTML = theme();
   $("#desktopSettings").hidden = !!android;
+  if ($("#androidSettings")) {
+    $("#androidSettings").hidden = !android;
+    $("#openModeSelect").innerHTML = openModeControl();
+    let savedOpenMode = "webview";
+    try {
+      savedOpenMode = localStorage.getItem("tl_open_mode") || savedOpenMode;
+    } catch {}
+    applyOpenMode(savedOpenMode);
+  }
   for (const el of document.querySelectorAll("[data-icon]"))
     el.insertAdjacentHTML("afterbegin", icon(el.dataset.icon));
   let saved = "system";
@@ -168,11 +197,33 @@
     el.hidden = !msg;
     el.textContent = msg;
   }
+  let apiSeq = 1;
+  const apiPending = new Map();
+  window.__tlResolveApi = (id, raw) => {
+    const slot = apiPending.get(id);
+    if (!slot) return;
+    apiPending.delete(id);
+    try {
+      slot.resolve(JSON.parse(raw));
+    } catch (err) {
+      slot.reject(err);
+    }
+  };
+  function callAndroidApi(method, path, body) {
+    if (android.callApiAsync) {
+      return new Promise((resolve, reject) => {
+        const id = apiSeq++;
+        apiPending.set(id, { resolve, reject });
+        android.callApiAsync(id, method, path, JSON.stringify(body));
+      });
+    }
+    return Promise.resolve(JSON.parse(android.callApi(method, path, JSON.stringify(body))));
+  }
   async function request(method, path, body = {}) {
     let response;
     try {
       response = android
-        ? JSON.parse(android.callApi(method, path, JSON.stringify(body)))
+        ? await callAndroidApi(method, path, body)
         : await (
             await fetch(path, {
               method,
@@ -367,30 +418,706 @@
       }
     }
   }
-  async function showDevices() {
+  let desktopPairingState = null,
+    desktopDevicePoll = null,
+    qrCountdownTimer = null,
+    qrPollTimer = null,
+    activeQrInviteId = null,
+    qrKnownPendingIds = new Set(),
+    qrModalSession = 0,
+    remoteHostsData = { device: null, hosts: [] },
+    activeRemoteHostId = null;
+
+  function stopQrTimers() {
+    qrModalSession++;
+    clearInterval(qrCountdownTimer);
+    qrCountdownTimer = null;
+    clearInterval(qrPollTimer);
+    qrPollTimer = null;
+    activeQrInviteId = null;
+  }
+
+  function stopDeviceTimers() {
+    clearInterval(desktopDevicePoll);
+    desktopDevicePoll = null;
+    stopQrTimers();
+  }
+
+  modal.addEventListener("close", stopQrTimers);
+
+  function renderDesktopDevices() {
+    const data = desktopPairingState;
+    if (!data) return;
+    const pendingBox = $("#devicePendingBox");
+    const pending = data.pending_requests || [];
+    if (pending.length) {
+      pendingBox.hidden = false;
+      pendingBox.innerHTML =
+        '<div class="panel pending-box"><div class="pending-head">收到 ' +
+        pending.length +
+        " 条手机配对申请，请核对指纹后确认</div>" +
+        pending
+          .map((r) => {
+            const mfp = (r.claim?.machine_fingerprint || "").slice(0, 16) || "未提供";
+            return (
+              '<div class="device-item"><div class="device-main"><div class="device-title">' +
+              esc(r.claim?.device_name || "Android 设备") +
+              '<span class="pill pending">待确认</span></div><div class="device-sub">公钥指纹 ' +
+              esc(r.device_fingerprint) +
+              " · 机器码 " +
+              esc(mfp) +
+              '</div></div><div class="device-ops">' +
+              '<button class="primary" data-act="approve-prompt" data-req="' +
+              esc(r.request_id) +
+              '">审批</button>' +
+              '<button class="secondary danger" data-act="reject-pending" data-req="' +
+              esc(r.request_id) +
+              '">拒绝</button></div></div>'
+            );
+          })
+          .join("") +
+        "</div>";
+    } else {
+      pendingBox.hidden = true;
+      pendingBox.innerHTML = "";
+    }
+
     const list = $("#deviceList");
-    $("#sharingNote").textContent = android
-      ? "局域网共享由电脑端按环境开启。"
-      : "局域网共享默认关闭。点击环境卡片右上角的更多按钮，可单独设置共享。";
-    if (android) {
-      list.innerHTML = empty("devices", "设备配对", "当前 Android 版本暂不支持扫码配对。");
+    const devices = Object.values(data.devices || {}).filter((d) => !d.revoked);
+    list.innerHTML = devices.length
+      ? devices
+          .map((d) => {
+            const isAdmin = String(d.role).toLowerCase() === "admin";
+            const allowedCount = (d.allowed_env_ids || []).length;
+            const mfp = (d.machine_fingerprint || "").slice(0, 16);
+            return (
+              '<div class="device-item"><div class="device-main"><div class="device-title">' +
+              esc(d.device_name) +
+              '<span class="pill ' +
+              (isAdmin ? "online" : "") +
+              '">' +
+              (isAdmin ? "管理员" : "普通设备") +
+              '</span></div><div class="device-sub">指纹 ' +
+              esc(d.fingerprint) +
+              (mfp ? " · 机器码 " + esc(mfp) : "") +
+              " · " +
+              (isAdmin ? "可启停并直连全部酒馆" : "已授权 " + allowedCount + " 个共享环境") +
+              '</div></div><div class="device-ops">' +
+              '<button class="secondary" data-act="edit-device" data-dev="' +
+              esc(d.device_id) +
+              '">权限</button>' +
+              '<button class="secondary danger" data-act="unpair-device" data-dev="' +
+              esc(d.device_id) +
+              '">撤销解绑</button></div></div>'
+            );
+          })
+          .join("")
+      : empty("devices", "还没有配对设备", "点击右上角「生成配对二维码」，使用手机端扫码配对。");
+  }
+
+  function maybeTransitionQrToApprove() {
+    if (!activeQrInviteId || !modal.open) return;
+    const pending = desktopPairingState?.pending_requests || [];
+    const matched =
+      pending.find((r) => r.invite_id === activeQrInviteId) ||
+      pending.find((r) => !qrKnownPendingIds.has(r.request_id));
+    if (!matched) return;
+    stopQrTimers();
+    modal.close();
+    notice("已收到手机扫码配对请求，请确认授权");
+    openApproveModal(matched.request_id);
+  }
+
+  async function loadDesktopDevices(silent = false) {
+    if (!silent) $("#deviceList").textContent = "正在读取设备…";
+    try {
+      desktopPairingState = await request("GET", "/api/v1/pairing/devices");
+      renderDesktopDevices();
+      maybeTransitionQrToApprove();
+    } catch (err) {
+      if (!silent) $("#deviceList").textContent = err.message;
+    }
+  }
+
+  async function openQrModal(preferredAddr = "") {
+    stopQrTimers();
+    const session = qrModalSession;
+    try {
+      const invite = await request(
+        "POST",
+        "/api/v1/pairing/invite",
+        preferredAddr ? { lan_addr: preferredAddr, ttl_secs: 180 } : { ttl_secs: 180 },
+      );
+      if (session !== qrModalSession) return;
+      await loadDesktopDevices(true);
+      if (session !== qrModalSession) return;
+      qrKnownPendingIds = new Set((desktopPairingState?.pending_requests || []).map((r) => r.request_id));
+      const payload = JSON.stringify(invite);
+      const candidates = desktopPairingState?.lan_candidates || [];
+      const selector =
+        candidates.length > 1
+          ? '<label>本机局域网 / 热点地址（可切换）<select id="qrAddrSelect">' +
+            candidates
+              .map(
+                (c) =>
+                  '<option value="' +
+                  esc(c.addr) +
+                  '"' +
+                  (c.addr === invite.lan_addr ? " selected" : "") +
+                  ">" +
+                  esc(c.addr) +
+                  " · " +
+                  esc(c.adapter_name) +
+                  (c.is_hotspot ? " [热点]" : "") +
+                  "</option>",
+              )
+              .join("") +
+            "</select></label>"
+          : "";
+      const svg = typeof qrSvg === "function" ? qrSvg(payload) : "<p>二维码渲染器未就绪</p>";
+      popup(
+        "扫码连接此电脑",
+        '<div class="qr-wrap">' +
+          svg +
+          '<div class="pill pending" id="qrCountdown">等待扫码 · 剩余 180 秒</div></div>' +
+          line("首选地址", esc(invite.lan_addr)) +
+          line("主机指纹", esc(invite.host_fingerprint)) +
+          selector +
+          '<p class="note">手机与电脑处于同一热点或局域网即可扫码配对；手机扫码后将自动关闭此窗口并弹出授权确认。若手机连热点无法连通，请在 Windows 防火墙中允许 Tavern Launcher 通过公用网络。</p>' +
+          '<div class="row">' +
+          '<button class="secondary" type="button" id="btnCopyPairCode">复制配对码</button>' +
+          '<button class="secondary" type="button" id="btnRefreshQr">刷新二维码</button>' +
+          btn("cancel", "关闭", "", "primary") +
+          "</div>",
+      );
+      activeQrInviteId = invite.invite_id;
+      const exp = invite.expires_at_unix;
+      const tick = () => {
+        const left = exp - Math.floor(Date.now() / 1000);
+        const el = $("#qrCountdown");
+        if (!el || !modal.open || session !== qrModalSession) {
+          clearInterval(qrCountdownTimer);
+          qrCountdownTimer = null;
+          return;
+        }
+        if (left <= 0) {
+          el.textContent = "二维码已过期，请点击刷新";
+          el.className = "pill revoked";
+          clearInterval(qrCountdownTimer);
+          qrCountdownTimer = null;
+        } else {
+          el.textContent = "等待扫码 · 剩余 " + left + " 秒";
+        }
+      };
+      tick();
+      qrCountdownTimer = setInterval(tick, 1000);
+      let qrPollBusy = false;
+      qrPollTimer = setInterval(async () => {
+        if (qrPollBusy || session !== qrModalSession || !modal.open) {
+          if (session !== qrModalSession || !modal.open) {
+            clearInterval(qrPollTimer);
+            qrPollTimer = null;
+          }
+          return;
+        }
+        qrPollBusy = true;
+        try {
+          await loadDesktopDevices(true);
+        } finally {
+          qrPollBusy = false;
+        }
+      }, 1000);
+      $("#qrAddrSelect")?.addEventListener("change", (ev) => openQrModal(ev.target.value));
+      $("#btnRefreshQr")?.addEventListener("click", () =>
+        openQrModal($("#qrAddrSelect")?.value || invite.lan_addr),
+      );
+      $("#btnCopyPairCode")?.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(payload);
+          notice("已复制配对码文本");
+        } catch {
+          popup("手动复制配对码", '<textarea class="code-box" readonly>' + esc(payload) + "</textarea>");
+        }
+      });
+    } catch (err) {
+      banner(err.message);
+    }
+  }
+
+  function openApproveModal(requestId) {
+    const req = (desktopPairingState?.pending_requests || []).find((r) => r.request_id === requestId);
+    if (!req) return;
+    const mfp = (req.claim?.machine_fingerprint || "").slice(0, 16) || "未提供";
+    const envChecks = envs.length
+      ? envs
+          .map(
+            (e) =>
+              '<label class="check-row"><input type="checkbox" name="allowEnv" value="' +
+              esc(e.env_id) +
+              '"' +
+              (e.lan_shared ? " checked" : "") +
+              " /><span>" +
+              esc(e.display_name) +
+              (e.lan_shared ? ' <span class="shared">(已开启共享)</span>' : " (未开启共享)") +
+              "</span></label>",
+          )
+          .join("")
+      : '<p class="note">当前尚未创建酒馆环境。</p>';
+    popup(
+      "确认配对设备",
+      line("设备名称", esc(req.claim?.device_name || "Android 手机")) +
+        line("公钥指纹", esc(req.device_fingerprint)) +
+        line("机器码指纹", esc(mfp)) +
+        '<label class="check-row"><input type="checkbox" id="approveGrantAdmin" /><span><strong>授予管理员权限 (Admin)</strong></span></label>' +
+        '<p class="note">默认普通设备仅可查看并连接已开启局域网共享且获授权的运行中酒馆；管理员可查看、启动/停止并直连全部酒馆。无论角色均不开放下载与删除。</p>' +
+        '<div id="approveEnvWrap"><h3>普通设备可访问的环境</h3>' +
+        envChecks +
+        "</div>" +
+        '<div class="row">' +
+        btn("cancel", "取消") +
+        '<button type="button" class="secondary danger" id="btnRejectApprove">拒绝</button>' +
+        '<button type="button" class="primary" id="btnConfirmApprove">同意配对</button></div>',
+    );
+    const toggleWrap = () => {
+      const wrap = $("#approveEnvWrap");
+      if (wrap) wrap.hidden = $("#approveGrantAdmin").checked;
+    };
+    $("#approveGrantAdmin").addEventListener("change", toggleWrap);
+    toggleWrap();
+    $("#btnRejectApprove").addEventListener("click", (ev) =>
+      perform(ev.currentTarget, async () => {
+        await request("POST", "/api/v1/pairing/pending/" + encodeURIComponent(requestId) + "/reject");
+        modal.close();
+        notice("已拒绝配对请求");
+        await loadDesktopDevices(true);
+      }),
+    );
+    $("#btnConfirmApprove").addEventListener("click", (ev) =>
+      perform(ev.currentTarget, async () => {
+        const grant_admin = $("#approveGrantAdmin").checked;
+        const allowed_env_ids = Array.from(modal.querySelectorAll('input[name="allowEnv"]:checked')).map(
+          (i) => i.value,
+        );
+        await request("POST", "/api/v1/pairing/pending/" + encodeURIComponent(requestId) + "/approve", {
+          grant_admin,
+          allowed_env_ids,
+        });
+        modal.close();
+        notice("已同意设备配对");
+        await loadDesktopDevices(true);
+      }),
+    );
+  }
+
+  function openEditDeviceModal(deviceId) {
+    const dev = desktopPairingState?.devices?.[deviceId];
+    if (!dev) return;
+    const isAdmin = String(dev.role).toLowerCase() === "admin";
+    const allowedSet = new Set(dev.allowed_env_ids || []);
+    const envChecks = envs.length
+      ? envs
+          .map(
+            (e) =>
+              '<label class="check-row"><input type="checkbox" name="editAllowEnv" value="' +
+              esc(e.env_id) +
+              '"' +
+              (allowedSet.has(e.env_id) ? " checked" : "") +
+              " /><span>" +
+              esc(e.display_name) +
+              (e.lan_shared ? ' <span class="shared">(已共享)</span>' : " (未共享)") +
+              "</span></label>",
+          )
+          .join("")
+      : '<p class="note">暂无环境。</p>';
+    popup(
+      "管理设备权限 · " + dev.device_name,
+      line("公钥指纹", esc(dev.fingerprint)) +
+        '<label class="check-row"><input type="checkbox" id="editGrantAdmin"' +
+        (isAdmin ? " checked" : "") +
+        " /><span><strong>管理员权限 (Admin)</strong>（可启停并直连全部酒馆）</span></label>" +
+        '<div id="editEnvWrap"><h3>普通设备授权环境</h3>' +
+        envChecks +
+        "</div>" +
+        '<div class="row">' +
+        btn("cancel", "取消") +
+        '<button type="button" class="primary" id="btnSaveDevicePerm">保存权限</button></div>',
+    );
+    const toggleWrap = () => {
+      const wrap = $("#editEnvWrap");
+      if (wrap) wrap.hidden = $("#editGrantAdmin").checked;
+    };
+    $("#editGrantAdmin").addEventListener("change", toggleWrap);
+    toggleWrap();
+    $("#btnSaveDevicePerm").addEventListener("click", (ev) =>
+      perform(ev.currentTarget, async () => {
+        const nextAdmin = $("#editGrantAdmin").checked;
+        await request("POST", "/api/v1/pairing/devices/" + encodeURIComponent(deviceId) + "/role", {
+          role: nextAdmin ? "admin" : "standard",
+        });
+        if (!nextAdmin) {
+          const nextChecked = new Set(
+            Array.from(modal.querySelectorAll('input[name="editAllowEnv"]:checked')).map((i) => i.value),
+          );
+          for (const e of envs) {
+            const had = allowedSet.has(e.env_id);
+            const has = nextChecked.has(e.env_id);
+            if (!had && has) {
+              await request(
+                "POST",
+                "/api/v1/pairing/devices/" + encodeURIComponent(deviceId) + "/grant-env",
+                { env_id: e.env_id },
+              );
+            } else if (had && !has) {
+              await request(
+                "POST",
+                "/api/v1/pairing/devices/" + encodeURIComponent(deviceId) + "/revoke-env",
+                { env_id: e.env_id },
+              );
+            }
+          }
+        }
+        modal.close();
+        notice("已更新设备权限");
+        await loadDesktopDevices(true);
+      }),
+    );
+  }
+
+  function renderAndroidHosts() {
+    const list = $("#deviceList");
+    const dev = remoteHostsData.device;
+    $("#sharingNote").textContent = dev
+      ? "本机：" +
+        dev.device_name +
+        " · 指纹 " +
+        dev.fingerprint +
+        " · 机器码 " +
+        dev.machine_fingerprint_short +
+        "（电脑端审批时可核对此指纹）。手机本地酒馆与电脑远程酒馆可同时运行。"
+      : "扫码连接同一热点或局域网内的电脑，通过软件内置加密路由直接访问电脑酒馆。";
+    const hosts = remoteHostsData.hosts || [];
+    if (!hosts.length) {
+      list.innerHTML = empty(
+        "devices",
+        "还没有已配对的电脑",
+        "点击右上角「扫码连接电脑」，扫描电脑端「设备与局域网」页面的配对二维码。",
+      );
       return;
     }
-    list.textContent = "正在读取设备…";
+    list.innerHTML = hosts
+      .map((h) => {
+        const st = h.status || "not_paired";
+        const online = !!h.online;
+        let pillCls = "",
+          pillText = "未配对",
+          ops = "";
+        if (st === "paired" && online) {
+          pillCls = "online";
+          pillText = "已配对 · 在线";
+          ops =
+            '<button class="primary" data-act="open-remote-pc" data-host="' +
+            esc(h.host_id) +
+            '">进入酒馆</button>' +
+            '<button class="secondary danger" data-act="remove-remote-host" data-host="' +
+            esc(h.host_id) +
+            '">移除</button>';
+        } else if (st === "paired" && !online) {
+          pillCls = "";
+          pillText = "已配对 · 离线";
+          ops =
+            '<button class="secondary" data-act="refresh-remote-hosts">重试</button>' +
+            '<button class="secondary danger" data-act="remove-remote-host" data-host="' +
+            esc(h.host_id) +
+            '">移除</button>';
+        } else if (st === "pending") {
+          pillCls = "pending";
+          pillText = "待确认";
+          ops =
+            '<button class="secondary" data-act="refresh-remote-hosts">刷新状态</button>' +
+            '<button class="secondary danger" data-act="remove-remote-host" data-host="' +
+            esc(h.host_id) +
+            '">移除</button>';
+        } else {
+          pillCls = "revoked";
+          pillText = "已撤销 / 未配对";
+          ops =
+            '<button class="primary" data-act="scan-qr">重新配对</button>' +
+            '<button class="secondary danger" data-act="remove-remote-host" data-host="' +
+            esc(h.host_id) +
+            '">移除</button>';
+        }
+        const roleTag =
+          st === "paired" && h.role
+            ? '<span class="pill">' + (h.role === "admin" ? "管理员" : "普通设备") + "</span>"
+            : "";
+        const sub =
+          st === "pending"
+            ? "等待电脑端点击同意配对 · " + esc(h.selected_addr || "")
+            : "地址 " + esc(h.selected_addr || "未知") + " · 指纹 " + esc(h.host_fingerprint || "");
+        return (
+          '<div class="device-item"><div class="device-main"' +
+          (st === "paired" && online
+            ? ' data-open-host="' + esc(h.host_id) + '" style="cursor:pointer"'
+            : "") +
+          '><div class="device-title">' +
+          esc(h.host_name || "Windows 电脑") +
+          '<span class="pill ' +
+          pillCls +
+          '">' +
+          pillText +
+          "</span>" +
+          roleTag +
+          '</div><div class="device-sub">' +
+          sub +
+          '</div></div><div class="device-ops">' +
+          ops +
+          "</div></div>"
+        );
+      })
+      .join("");
+  }
+
+  async function loadAndroidHosts(doRefresh = false) {
     try {
-      const devices = Object.values((await request("GET", "/api/v1/pairing/devices")).devices).filter(
-        (d) => !d.revoked,
+      remoteHostsData = await request(
+        doRefresh ? "POST" : "GET",
+        doRefresh ? "/api/v1/remote/hosts/refresh" : "/api/v1/remote/hosts",
       );
-      list.innerHTML = devices.length
-        ? devices
-            .map((d) =>
-              line(esc(d.device_name), String(d.role).toLowerCase() === "admin" ? "管理员" : "普通设备"),
-            )
-            .join("")
-        : empty("devices", "还没有配对设备", "已授权的远程设备将显示在这里。");
+      renderAndroidHosts();
     } catch (err) {
-      list.textContent = err.message;
+      $("#deviceList").textContent = err.message;
     }
+  }
+
+  async function openRemotePc(hostId) {
+    activeRemoteHostId = hostId;
+    $("#deviceMainView").hidden = true;
+    const view = $("#remotePcView");
+    view.hidden = false;
+    view.innerHTML =
+      '<div class="top split"><button class="secondary" data-act="back-to-devices">' +
+      icon("back") +
+      '返回设备</button></div><div class="panel"><div class="empty"><p>正在通过加密通道读取电脑酒馆环境…</p></div></div>';
+    try {
+      const data = await request(
+        "GET",
+        "/api/v1/remote/hosts/" + encodeURIComponent(hostId) + "/environments",
+      );
+      const host = data.host || {};
+      const role = String(data.role || "standard").toLowerCase();
+      const isAdmin = role === "admin";
+      const reachable = host.reachable_addrs || [];
+      const remoteEnvs = Object.values(data.environments || {});
+
+      const addrBar =
+        reachable.length > 1
+          ? '<div class="panel addr-bar"><span>可联通地址（可切换）</span><select id="remoteAddrSwitch">' +
+            reachable
+              .map(
+                (a) =>
+                  '<option value="' +
+                  esc(a) +
+                  '"' +
+                  (a === host.selected_addr ? " selected" : "") +
+                  ">" +
+                  esc(a) +
+                  "</option>",
+              )
+              .join("") +
+            "</select></div>"
+          : '<div class="panel addr-bar"><span class="device-sub">已通过加密路由直连 ' +
+            esc(host.selected_addr || "") +
+            '</span><span class="pill online">加密通道</span></div>';
+
+      const cardsHtml = remoteEnvs.length
+        ? '<div class="panel">' +
+          remoteEnvs
+            .map((e) => {
+              const running = e.state === "running";
+              const isIdle = e.state === "stopped" || e.state === "created";
+              const stateText = states[e.state] || states.unknown;
+              let btns = "";
+              if (running) {
+                btns =
+                  '<button class="primary" data-act="connect-remote-env" data-host="' +
+                  esc(hostId) +
+                  '" data-env="' +
+                  esc(e.env_id) +
+                  '" data-title="' +
+                  esc((host.host_name || "电脑") + " · " + e.display_name) +
+                  '">' +
+                  icon("open") +
+                  "连接酒馆</button>";
+                if (isAdmin) {
+                  btns +=
+                    '<button class="secondary" data-act="stop-remote-env" data-host="' +
+                    esc(hostId) +
+                    '" data-env="' +
+                    esc(e.env_id) +
+                    '">' +
+                    icon("stop") +
+                    "停止</button>";
+                }
+              } else if (isIdle) {
+                if (isAdmin) {
+                  btns =
+                    e.installed === false
+                      ? '<span class="device-sub">电脑端尚未安装此酒馆（手机端不开放下载安装）</span>'
+                      : '<button class="primary" data-act="start-remote-env" data-host="' +
+                        esc(hostId) +
+                        '" data-env="' +
+                        esc(e.env_id) +
+                        '">' +
+                        icon("play") +
+                        "启动酒馆</button>";
+                } else {
+                  btns = '<span class="device-sub">已停止（仅管理员可远程启动）</span>';
+                }
+              } else {
+                btns = "<button disabled>" + esc(stateText) + "…</button>";
+              }
+              return (
+                '<div class="remote-card"><div class="split"><div><h2>' +
+                esc(e.display_name) +
+                '</h2><div class="meta" style="margin:6px 0 0">' +
+                icon("layers") +
+                "SillyTavern " +
+                esc(e.st_version || "1.19.1") +
+                "<i></i>" +
+                icon("port") +
+                "端口 " +
+                esc(e.fixed_port) +
+                (e.lan_shared ? '<span class="shared">已共享</span>' : "") +
+                '</div></div><span class="pill ' +
+                (running ? "online" : "") +
+                '">' +
+                esc(stateText) +
+                '</span></div><div class="actions">' +
+                btns +
+                "</div></div>"
+              );
+            })
+            .join("") +
+          "</div>"
+        : '<div class="panel">' +
+          empty(
+            "layers",
+            "暂无可访问的酒馆环境",
+            isAdmin
+              ? "电脑端尚未创建酒馆环境。"
+              : "电脑端尚未对本设备授权并开启局域网共享的酒馆环境。",
+          ) +
+          "</div>";
+
+      view.innerHTML =
+        '<div class="top split"><div class="row"><button class="secondary" data-act="back-to-devices">' +
+        icon("back") +
+        "返回</button><h1>" +
+        esc(host.host_name || "电脑酒馆") +
+        '</h1><span class="pill ' +
+        (isAdmin ? "online" : "") +
+        '">' +
+        (isAdmin ? "管理员" : "普通设备") +
+        '</span></div><button class="icon" data-act="reload-remote-pc" aria-label="刷新">' +
+        icon("refresh") +
+        "</button></div>" +
+        addrBar +
+        cardsHtml +
+        '<p class="note">仅展示电脑端的 SillyTavern 环境；点击「连接酒馆」将通过软件内置路由直接在应用内打开，不影响手机本地酒馆运行。</p>';
+
+      $("#remoteAddrSwitch")?.addEventListener("change", async (ev) => {
+        try {
+          await request("POST", "/api/v1/remote/hosts/" + encodeURIComponent(hostId) + "/select-addr", {
+            addr: ev.target.value,
+          });
+          notice("已切换连接地址：" + ev.target.value);
+          await openRemotePc(hostId);
+        } catch (err) {
+          banner(err.message);
+        }
+      });
+    } catch (err) {
+      view.innerHTML =
+        '<div class="top split"><button class="secondary" data-act="back-to-devices">' +
+        icon("back") +
+        '返回设备</button><button class="secondary" data-act="reload-remote-pc">重试</button></div><div class="panel">' +
+        empty("devices", "无法读取电脑酒馆", esc(err.message)) +
+        "</div>";
+    }
+  }
+
+  function openManualPairModal() {
+    popup(
+      "粘贴电脑配对码",
+      '<p>如果暂时无法使用摄像头，可复制电脑端二维码弹窗中的配对码文本粘贴到此处。</p>' +
+        '<textarea id="manualPairInput" class="code-box" placeholder="粘贴配对码 JSON…"></textarea>' +
+        '<div class="row">' +
+        btn("cancel", "取消") +
+        '<button type="button" class="primary" id="btnSubmitManualPair">发起配对</button></div>',
+    );
+    $("#btnSubmitManualPair").addEventListener("click", (ev) =>
+      perform(ev.currentTarget, async () => {
+        const payload = $("#manualPairInput").value.trim();
+        if (!payload) throw Error("请先粘贴配对码内容。");
+        await submitScannedPayload(payload);
+        modal.close();
+      }),
+    );
+  }
+
+  async function submitScannedPayload(payload) {
+    banner("正在探测电脑局域网地址并建立加密配对申请…");
+    try {
+      const host = await request("POST", "/api/v1/remote/pair", { payload });
+      banner();
+      notice("已发送配对申请到「" + (host.host_name || "电脑") + "」，请在电脑端点击同意");
+      activeRemoteHostId = null;
+      selectTab("devices");
+    } catch (err) {
+      banner(err.message);
+      throw err;
+    }
+  }
+
+  window.__tlOnQrScanned = (payload) => {
+    submitScannedPayload(payload).catch(() => {});
+  };
+
+  async function showDevices() {
+    stopDeviceTimers();
+    $("#deviceMainView").hidden = false;
+    $("#remotePcView").hidden = true;
+    activeRemoteHostId = null;
+
+    if (android) {
+      $("#devicesTitle").textContent = "设备与电脑";
+      $("#devicePendingBox").hidden = true;
+      $("#deviceActions").innerHTML =
+        '<button class="icon" data-act="refresh-remote-hosts" aria-label="刷新状态" title="刷新状态">' +
+        icon("refresh") +
+        "</button>" +
+        '<button class="secondary" data-act="manual-pair">粘贴码</button>' +
+        '<button class="primary" data-act="scan-qr">' +
+        icon("qr") +
+        "扫码连接电脑</button>";
+      await loadAndroidHosts(true);
+      return;
+    }
+
+    $("#devicesTitle").textContent = "设备与局域网";
+    $("#sharingNote").textContent =
+      "局域网共享默认关闭。点击环境卡片右上角的更多按钮可单独开关共享；首次扫码配对需在此页确认授权。";
+    $("#deviceActions").innerHTML =
+      '<button class="icon" data-act="refresh-desktop-devices" aria-label="刷新" title="刷新">' +
+      icon("refresh") +
+      "</button>" +
+      '<button class="primary" data-act="show-qr">' +
+      icon("qr") +
+      "生成配对二维码</button>";
+    await loadDesktopDevices(false);
+    desktopDevicePoll = setInterval(() => {
+      if (!$("#panel-devices").hidden) loadDesktopDevices(true);
+    }, 3500);
   }
   async function showFaults() {
     const list = $("#faultList");
@@ -409,6 +1136,7 @@
     }
   }
   function selectTab(tab) {
+    if (tab !== "devices") stopDeviceTimers();
     for (const b of document.querySelectorAll("[data-tab]")) {
       const current = b.dataset.tab === tab;
       if (current) b.setAttribute("aria-current", "page");
@@ -428,7 +1156,6 @@
   }
   function installProgress(j) {
     const labels = {
-      cloning: "GitClone · 正在获取固定标签",
       checking: "正在检查缓存",
       connecting: "连接下载源",
       retrying: "稍后重试",
@@ -470,7 +1197,9 @@
       (counted ? 'max="' + j.total + '" value="' + j.received + '"' : "") +
       "></progress><p>" +
       esc(detail) +
-      "</p></div>"
+      "</p>" +
+      (j.notice ? '<p class="install-notice">' + esc(j.notice) + "</p>" : "") +
+      "</div>"
     );
   }
   async function checkInstall() {
@@ -527,7 +1256,7 @@
       $("#customUrls").disabled = $("#customUrls").hidden = v !== "custom";
       $("#createTip").textContent =
         hints[v] +
-        (v === "online" && $("#sourceChoice").value === "mirror" ? " 镜像不可用时自动回退官方源。" : "");
+        (v === "online" ? " 连接失败或速率偏低时将自动顺延切换加速镜像与官方源。" : "");
       $("#btnSubmitCreate").textContent =
         v === "blank"
           ? "仅创建"
@@ -607,15 +1336,116 @@
       button.disabled = false;
     }
   }
-  async function handleAction(act) {
+  async function handleAction(act, button) {
     const e = envs.find((item) => item.env_id === selectedId);
     const path = e ? base + "/" + e.env_id + "/" : "";
     const name = esc(e?.display_name);
     const active = envs.find((item) => item.state === "running");
     switch (act) {
       case "cancel":
+        stopQrTimers();
         modal.close();
         return;
+      case "show-qr":
+        await openQrModal();
+        return;
+      case "refresh-desktop-devices":
+        await loadDesktopDevices(false);
+        notice("已刷新设备列表");
+        return;
+      case "approve-prompt":
+        openApproveModal(button?.dataset.req);
+        return;
+      case "reject-pending":
+        await request(
+          "POST",
+          "/api/v1/pairing/pending/" + encodeURIComponent(button?.dataset.req || "") + "/reject",
+        );
+        notice("已拒绝配对请求");
+        await loadDesktopDevices(true);
+        return;
+      case "edit-device":
+        openEditDeviceModal(button?.dataset.dev);
+        return;
+      case "unpair-device": {
+        const devId = button?.dataset.dev;
+        if (!devId) return;
+        await request("POST", "/api/v1/pairing/devices/" + encodeURIComponent(devId) + "/unpair");
+        notice("已撤销设备授权并断开连接");
+        await loadDesktopDevices(true);
+        return;
+      }
+      case "scan-qr":
+        if (android?.startQrScan) android.startQrScan();
+        else openManualPairModal();
+        return;
+      case "manual-pair":
+        openManualPairModal();
+        return;
+      case "refresh-remote-hosts":
+        await loadAndroidHosts(true);
+        notice("已刷新电脑状态");
+        return;
+      case "remove-remote-host": {
+        const hid = button?.dataset.host;
+        if (!hid) return;
+        await request("POST", "/api/v1/remote/hosts/" + encodeURIComponent(hid) + "/delete");
+        notice("已移除电脑记录");
+        await loadAndroidHosts(false);
+        return;
+      }
+      case "open-remote-pc":
+        await openRemotePc(button?.dataset.host);
+        return;
+      case "back-to-devices":
+        await showDevices();
+        return;
+      case "reload-remote-pc":
+        if (activeRemoteHostId) await openRemotePc(activeRemoteHostId);
+        return;
+      case "start-remote-env": {
+        const hid = button?.dataset.host,
+          eid = button?.dataset.env;
+        banner("正在请求电脑启动酒馆，首次编译可能需要 30–60 秒，请稍候…");
+        await request(
+          "POST",
+          "/api/v1/remote/hosts/" + encodeURIComponent(hid) + "/environments/" + encodeURIComponent(eid) + "/start",
+        );
+        banner();
+        notice("电脑酒馆已启动");
+        await openRemotePc(hid);
+        return;
+      }
+      case "stop-remote-env": {
+        const hid = button?.dataset.host,
+          eid = button?.dataset.env;
+        await request(
+          "POST",
+          "/api/v1/remote/hosts/" + encodeURIComponent(hid) + "/environments/" + encodeURIComponent(eid) + "/stop",
+        );
+        notice("已停止电脑酒馆");
+        await openRemotePc(hid);
+        return;
+      }
+      case "connect-remote-env": {
+        const hid = button?.dataset.host,
+          eid = button?.dataset.env,
+          title = button?.dataset.title || "电脑酒馆";
+        const route = await request(
+          "POST",
+          "/api/v1/remote/hosts/" + encodeURIComponent(hid) + "/environments/" + encodeURIComponent(eid) + "/route",
+        );
+        if (android) {
+          if (androidOpenMode === "browser" && android.openExternalBrowser) {
+            android.openExternalBrowser(route.origin + "/");
+          } else if (android.openRemoteTavern) {
+            android.openRemoteTavern(title, route.origin);
+          }
+        } else {
+          notice("远程路由已就绪：" + route.origin);
+        }
+        return;
+      }
       case "start-daemon":
         await request("POST", "/ui/start-daemon");
         notice("已手动启动管理后台");
@@ -651,8 +1481,13 @@
         details(e);
         return;
       case "open":
-        if (android) android.openTavern(e.env_id, originFor(e));
-        else await request("POST", "/ui/open-browser", { origin: originFor(e) });
+        if (android) {
+          if (androidOpenMode === "browser" && android.openExternalBrowser) {
+            android.openExternalBrowser(originFor(e) + "/");
+          } else {
+            android.openTavern(e.env_id, originFor(e));
+          }
+        } else await request("POST", "/ui/open-browser", { origin: originFor(e) });
         return;
       case "start":
         if (android && active) {
@@ -745,10 +1580,22 @@
 
   document.addEventListener("click", (event) => {
     const b = event.target.closest("button");
-    if (!b) return;
-    const { tab, themeChoice, act } = b.dataset;
+    if (!b) {
+      const hostEl = event.target.closest("[data-open-host]");
+      if (hostEl) openRemotePc(hostEl.dataset.openHost);
+      return;
+    }
+    const { tab, themeChoice, openMode, act } = b.dataset;
     if (tab) {
       selectTab(tab);
+      return;
+    }
+    if (openMode) {
+      applyOpenMode(openMode);
+      try {
+        localStorage.setItem("tl_open_mode", openMode);
+      } catch {}
+      notice("酒馆打开方式已切换为" + openModes[openMode]);
       return;
     }
     if (themeChoice) {
@@ -761,7 +1608,7 @@
     }
     const card = b.closest("article");
     if (card) selectedId = card.dataset.env;
-    if (act) perform(b, () => handleAction(act));
+    if (act) perform(b, () => handleAction(act, b));
   });
   // MainActivity clicks this same control after imports and service state changes.
   $("#btnRefresh").addEventListener("click", (event) => {

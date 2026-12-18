@@ -356,4 +356,197 @@ mod android_jni {
         };
         ret_str(&env, &out)
     }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_tavernlauncher_core_NativeCore_decodeQrLuma<'local>(
+        env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        luma: jni::objects::JByteArray<'local>,
+        width: jni::sys::jint,
+        height: jni::sys::jint,
+    ) -> jstring {
+        if width <= 0 || height <= 0 {
+            return ret_str(&env, "");
+        }
+        let Ok(bytes) = env.convert_byte_array(luma) else {
+            return ret_str(&env, "");
+        };
+        let found = crate::remote_proxy::decode_qr_luma(width as usize, height as usize, &bytes)
+            .unwrap_or_default();
+        ret_str(&env, &found)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_tavernlauncher_core_NativeCore_generateDeviceIdentity<
+        'local,
+    >(
+        env: JNIEnv<'local>,
+        _class: JClass<'local>,
+    ) -> jstring {
+        let id = crate::remote_proxy::generate_device_identity();
+        let resp = crate::error::ApiResponse::success(id);
+        ret_str(&env, &serde_json::to_string(&resp).unwrap())
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_tavernlauncher_core_NativeCore_computeMachineFingerprint<
+        'local,
+    >(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        android_id: JString<'local>,
+        manufacturer: JString<'local>,
+        model: JString<'local>,
+        device: JString<'local>,
+        hardware: JString<'local>,
+        salt: JString<'local>,
+    ) -> jstring {
+        let aid = get_str(&mut env, &android_id);
+        let mfr = get_str(&mut env, &manufacturer);
+        let mdl = get_str(&mut env, &model);
+        let dev = get_str(&mut env, &device);
+        let hw = get_str(&mut env, &hardware);
+        let slt = get_str(&mut env, &salt);
+        let fp = crate::pairing::compute_machine_fingerprint(&aid, &mfr, &mdl, &dev, &hw, &slt);
+        ret_str(&env, &fp)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_tavernlauncher_core_NativeCore_probeHostCandidates<'local>(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        candidates_json: JString<'local>,
+        expected_pubkey: JString<'local>,
+    ) -> jstring {
+        let raw = get_str(&mut env, &candidates_json);
+        let pubkey = get_str(&mut env, &expected_pubkey);
+        let candidates: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        let expected = if pubkey.trim().is_empty() {
+            None
+        } else {
+            Some(pubkey.trim())
+        };
+        let found = crate::remote_proxy::probe_candidate_addrs(&candidates, expected);
+        let resp = crate::error::ApiResponse::success(found);
+        ret_str(&env, &serde_json::to_string(&resp).unwrap())
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_tavernlauncher_core_NativeCore_submitQrPairing<'local>(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        invite_json: JString<'local>,
+        device_id: JString<'local>,
+        device_name: JString<'local>,
+        device_secret_b64: JString<'local>,
+        machine_fp: JString<'local>,
+    ) -> jstring {
+        let raw_inv = get_str(&mut env, &invite_json);
+        let dev_id = get_str(&mut env, &device_id);
+        let dev_name = get_str(&mut env, &device_name);
+        let dev_sec = get_str(&mut env, &device_secret_b64);
+        let mfp = get_str(&mut env, &machine_fp);
+        let result = serde_json::from_str::<crate::pairing::PairingInvitation>(&raw_inv)
+            .map_err(|_| {
+                crate::error::CoreError::new(
+                    crate::error::ErrorCode::InvalidJson,
+                    "二维码内容格式无效，请扫描 Tavern Launcher 电脑端生成的配对码",
+                )
+            })
+            .and_then(|inv| {
+                crate::remote_proxy::submit_qr_pairing(&inv, &dev_id, &dev_name, &dev_sec, &mfp)
+            });
+        installation_result(&env, result)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_tavernlauncher_core_NativeCore_queryPairingStatus<'local>(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        addr: JString<'local>,
+        host_pubkey: JString<'local>,
+        device_id: JString<'local>,
+        machine_fp: JString<'local>,
+    ) -> jstring {
+        let a = get_str(&mut env, &addr);
+        let pk = get_str(&mut env, &host_pubkey);
+        let dev_id = get_str(&mut env, &device_id);
+        let mfp = get_str(&mut env, &machine_fp);
+        let result = crate::remote_proxy::query_pairing_status(&a, &pk, &dev_id, &mfp);
+        installation_result(&env, result)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_tavernlauncher_core_NativeCore_fetchRemoteEnvironments<
+        'local,
+    >(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        addr: JString<'local>,
+        host_pubkey: JString<'local>,
+        device_id: JString<'local>,
+        device_secret_b64: JString<'local>,
+        machine_fp: JString<'local>,
+    ) -> jstring {
+        let a = get_str(&mut env, &addr);
+        let pk = get_str(&mut env, &host_pubkey);
+        let dev_id = get_str(&mut env, &device_id);
+        let dev_sec = get_str(&mut env, &device_secret_b64);
+        let mfp = get_str(&mut env, &machine_fp);
+        let result =
+            crate::remote_proxy::fetch_remote_environments(&a, &pk, &dev_id, &dev_sec, &mfp);
+        installation_result(&env, result)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_tavernlauncher_core_NativeCore_controlRemoteEnvironment<
+        'local,
+    >(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        addr: JString<'local>,
+        host_pubkey: JString<'local>,
+        device_id: JString<'local>,
+        device_secret_b64: JString<'local>,
+        machine_fp: JString<'local>,
+        env_id: JString<'local>,
+        action: JString<'local>,
+    ) -> jstring {
+        let a = get_str(&mut env, &addr);
+        let pk = get_str(&mut env, &host_pubkey);
+        let dev_id = get_str(&mut env, &device_id);
+        let dev_sec = get_str(&mut env, &device_secret_b64);
+        let mfp = get_str(&mut env, &machine_fp);
+        let eid = get_str(&mut env, &env_id);
+        let act = get_str(&mut env, &action);
+        let result = crate::remote_proxy::control_remote_environment(
+            &a, &pk, &dev_id, &dev_sec, &mfp, &eid, &act,
+        );
+        installation_result(&env, result)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_org_tavernlauncher_core_NativeCore_registerRemoteRoute<'local>(
+        mut env: JNIEnv<'local>,
+        _class: JClass<'local>,
+        route_json: JString<'local>,
+    ) -> jstring {
+        let raw = get_str(&mut env, &route_json);
+        let result = serde_json::from_str::<crate::remote_proxy::RemoteRouteTarget>(&raw)
+            .map_err(|e| {
+                crate::error::CoreError::new(
+                    crate::error::ErrorCode::InvalidJson,
+                    format!("远程路由参数无效: {e}"),
+                )
+            })
+            .and_then(|target| {
+                let proxy = crate::remote_proxy::LocalRouteProxy::global()?;
+                let origin = proxy.register_route(target);
+                Ok(serde_json::json!({
+                    "origin": origin,
+                    "port": proxy.port(),
+                }))
+            });
+        installation_result(&env, result)
+    }
 }

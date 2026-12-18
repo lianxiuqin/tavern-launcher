@@ -39,8 +39,8 @@ mod app {
         TargetArch, TargetPlatform, TargetSpec, FIXED_NODE_VERSION, SUPPORTED_ST_VERSION,
     };
     use tavern_core::pairing::{
-        ChallengeResponse, HostIdentity, PairingClaim, PairingManager, RemoteAction,
-        PAIRING_PROTOCOL_VERSION,
+        ChallengeResponse, HostIdentity, PairingClaim, PairingManager, PendingPairingStatus,
+        RemoteAction, PAIRING_PROTOCOL_VERSION,
     };
     use tavern_core::signing::{SignedBundleEnvelope, TrustedKeyRing};
     use tavern_core::state::{
@@ -48,6 +48,7 @@ mod app {
         OperationKind, OperationOutcome, OperationRequest, RuntimeEvidence, StateDocument,
         StateStore,
     };
+    use tavern_core::tunnel::{EncryptedStream, TUNNEL_MAGIC};
     use tavern_core::update::{
         evaluate_st_update_preflight, execute_st_update_transaction, UpdateFaultPoint,
     };
@@ -55,14 +56,17 @@ mod app {
     use crate::ipc::{
         constant_time_eq, read_http_request, write_http_response, HttpRequest, HttpResponse,
     };
-    use crate::lan_gateway::{proxy_to_local_st, read_lan_http_request};
+    use crate::lan_gateway::{
+        proxy_to_local_st, read_lan_http_request, write_lan_http_response, LanTransport,
+    };
     use crate::win_proc::{
-        inspect_process, is_loopback_port_free, probe_http_get, send_ctrl_c_helper,
-        spawn_hidden_console_node, tcp_listener_owner_pid, verified_force_kill, ForceKillResult,
-        SingleInstanceGuard,
+        inspect_process, is_loopback_port_free, list_lan_ipv4_candidates, probe_http_get,
+        send_ctrl_c_helper, spawn_hidden_console_node, tcp_listener_owner_pid, verified_force_kill,
+        ForceKillResult, SingleInstanceGuard,
     };
 
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DEFAULT_LAN_PORT: u16 = 29741;
 
     #[derive(Debug, Clone)]
     struct ManagedChild {
@@ -142,10 +146,14 @@ mod app {
         }
 
         fn persist_pairing(&self) {
-            let pm = self.pairing.lock().unwrap();
-            if let Ok(json) = serde_json::to_string_pretty(&*pm) {
+            let json = {
+                let pm = self.pairing.lock().unwrap();
+                serde_json::to_string_pretty(&*pm).ok()
+            };
+            if let Some(json) = json {
                 let tmp = self.pairing_path.with_extension("json.tmp");
-                if fs::write(&tmp, json).is_ok() {
+                if fs::write(&tmp, &json).is_ok() && fs::rename(&tmp, &self.pairing_path).is_err() {
+                    let _ = fs::remove_file(&self.pairing_path);
                     let _ = fs::rename(&tmp, &self.pairing_path);
                 }
             }
@@ -270,6 +278,26 @@ mod app {
         grant_admin: bool,
         #[serde(default)]
         allowed_env_ids: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct ApprovePendingReq {
+        #[serde(default)]
+        grant_admin: bool,
+        #[serde(default)]
+        allowed_env_ids: Vec<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct SetDeviceRoleReq {
+        role: DeviceRole,
+    }
+
+    #[derive(Deserialize)]
+    struct PairingStatusReq {
+        device_id: String,
+        #[serde(default)]
+        machine_fingerprint: String,
     }
 
     #[derive(Deserialize)]
@@ -1249,8 +1277,11 @@ mod app {
                 let parsed: LanListenReq =
                     serde_json::from_str(req.body.trim_start_matches('\u{feff}'))
                         .unwrap_or(LanListenReq { bind: None });
-                let bind = parsed.bind.unwrap_or_else(|| "127.0.0.1:0".to_string());
-                match ensure_lan_listener(ctx, &bind) {
+                let result = match parsed.bind {
+                    Some(b) => ensure_lan_listener(ctx, &b),
+                    None => ensure_lan_listener_default(ctx),
+                };
+                match result {
                     Ok(addr) => json_ok(serde_json::json!({ "lan_addr": addr })),
                     Err(e) => json_err(
                         500,
@@ -1267,18 +1298,90 @@ mod app {
                     ttl_secs: None,
                     lan_addr: None,
                 });
+                let need_listen = ctx.lan_addr.lock().unwrap().is_none();
+                if need_listen {
+                    if let Err(e) = ensure_lan_listener_default(ctx) {
+                        return json_err(
+                            500,
+                            "Internal Server Error",
+                            CoreError::new(ErrorCode::IoError, e),
+                        );
+                    }
+                }
+                let bound_addr = ctx
+                    .lan_addr
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .unwrap_or_else(|| format!("127.0.0.1:{DEFAULT_LAN_PORT}"));
+                let port = bound_addr
+                    .rsplit(':')
+                    .next()
+                    .and_then(|p| p.parse::<u16>().ok())
+                    .unwrap_or(DEFAULT_LAN_PORT);
+                let discovered = list_lan_ipv4_candidates(port);
                 let lan_addr = parsed
                     .lan_addr
-                    .or_else(|| ctx.lan_addr.lock().unwrap().clone())
-                    .unwrap_or_else(|| "127.0.0.1:0".to_string());
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        if bound_addr.starts_with("0.0.0.0:") {
+                            discovered.first().map(|c| c.addr.clone())
+                        } else {
+                            Some(bound_addr.clone())
+                        }
+                    })
+                    .unwrap_or(bound_addr);
+                let mut candidate_addrs: Vec<String> = vec![lan_addr.clone()];
+                for item in &discovered {
+                    if !candidate_addrs.iter().any(|a| a == &item.addr) {
+                        candidate_addrs.push(item.addr.clone());
+                    }
+                }
                 let ttl = parsed.ttl_secs.unwrap_or(180);
-                let invite =
-                    ctx.pairing
-                        .lock()
-                        .unwrap()
-                        .create_invitation(lan_addr, now_unix(), ttl);
+                let invite = ctx
+                    .pairing
+                    .lock()
+                    .unwrap()
+                    .create_invitation_with_candidates(lan_addr, candidate_addrs, now_unix(), ttl);
                 ctx.persist_pairing();
                 json_ok(invite)
+            }
+            ("POST", ["api", "v1", "pairing", "pending", request_id, "approve"]) => {
+                let parsed: ApprovePendingReq = serde_json::from_str(
+                    req.body.trim_start_matches('\u{feff}'),
+                )
+                .unwrap_or(ApprovePendingReq {
+                    grant_admin: false,
+                    allowed_env_ids: Vec::new(),
+                });
+                let allowed: BTreeSet<String> = parsed.allowed_env_ids.into_iter().collect();
+                let res = ctx.pairing.lock().unwrap().approve_pending_request(
+                    request_id,
+                    parsed.grant_admin,
+                    allowed,
+                    now_unix(),
+                );
+                match res {
+                    Ok(dev) => {
+                        ctx.persist_pairing();
+                        json_ok(dev)
+                    }
+                    Err(e) => json_err(400, "Bad Request", e),
+                }
+            }
+            ("POST", ["api", "v1", "pairing", "pending", request_id, "reject"]) => {
+                let res = ctx
+                    .pairing
+                    .lock()
+                    .unwrap()
+                    .reject_pending_request(request_id);
+                match res {
+                    Ok(()) => {
+                        ctx.persist_pairing();
+                        json_ok(serde_json::json!({ "request_id": request_id, "rejected": true }))
+                    }
+                    Err(e) => json_err(400, "Bad Request", e),
+                }
             }
             ("POST", ["api", "v1", "pairing", "confirm"]) => {
                 let parsed: ConfirmPairingReq =
@@ -1309,6 +1412,18 @@ mod app {
             }
             ("GET", ["api", "v1", "pairing", "devices"]) => {
                 let pm = ctx.pairing.lock().unwrap();
+                let lan_addr = ctx.lan_addr.lock().unwrap().clone();
+                let lan_port = lan_addr
+                    .as_deref()
+                    .and_then(|a| a.rsplit(':').next())
+                    .and_then(|p| p.parse::<u16>().ok());
+                let lan_candidates = list_lan_ipv4_candidates(lan_port.unwrap_or(DEFAULT_LAN_PORT));
+                let pending: Vec<_> = pm
+                    .pending_requests
+                    .values()
+                    .filter(|r| r.status == PendingPairingStatus::Pending)
+                    .cloned()
+                    .collect();
                 json_ok(serde_json::json!({
                     "host": {
                         "host_id": pm.host.host_id,
@@ -1316,10 +1431,38 @@ mod app {
                         "public_key_base64": pm.host.public_key_base64,
                         "fingerprint": pm.host.fingerprint,
                     },
-                    "lan_addr": *ctx.lan_addr.lock().unwrap(),
+                    "lan_addr": lan_addr,
+                    "lan_port": lan_port,
+                    "lan_candidates": lan_candidates,
                     "devices": pm.devices,
+                    "pending_requests": pending,
                     "active_sessions": pm.sessions.len(),
                 }))
+            }
+            ("POST", ["api", "v1", "pairing", "devices", device_id, "role"]) => {
+                let parsed: SetDeviceRoleReq =
+                    match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return json_err(
+                                400,
+                                "Bad Request",
+                                CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                            )
+                        }
+                    };
+                let res = ctx
+                    .pairing
+                    .lock()
+                    .unwrap()
+                    .set_device_role(device_id, parsed.role);
+                match res {
+                    Ok(dev) => {
+                        ctx.persist_pairing();
+                        json_ok(dev)
+                    }
+                    Err(e) => json_err(400, "Bad Request", e),
+                }
             }
             ("POST", ["api", "v1", "pairing", "devices", device_id, "grant-env"]) => {
                 let parsed: DeviceEnvReq =
@@ -1709,6 +1852,11 @@ mod app {
         }
     }
 
+    fn ensure_lan_listener_default(ctx: &Arc<DaemonCtx>) -> Result<String, String> {
+        ensure_lan_listener(ctx, &format!("0.0.0.0:{DEFAULT_LAN_PORT}"))
+            .or_else(|_| ensure_lan_listener(ctx, "0.0.0.0:0"))
+    }
+
     fn ensure_lan_listener(ctx: &Arc<DaemonCtx>, bind_addr: &str) -> Result<String, String> {
         let mut guard = ctx.lan_addr.lock().unwrap();
         if let Some(existing) = guard.as_ref() {
@@ -1728,12 +1876,13 @@ mod app {
         thread::spawn(move || {
             while !lan_ctx.exit_requested.load(Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((mut stream, _)) => {
+                    Ok((stream, _)) => {
                         let c = Arc::clone(&lan_ctx);
                         thread::spawn(move || {
                             let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-                            handle_lan_connection(&c, &mut stream);
+                            let _ = stream.set_nodelay(true);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+                            handle_lan_connection(&c, stream);
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1746,15 +1895,36 @@ mod app {
         Ok(actual)
     }
 
-    fn handle_lan_connection(ctx: &Arc<DaemonCtx>, stream: &mut TcpStream) {
-        let Ok((req, raw_target)) = read_lan_http_request(stream) else {
+    fn handle_lan_connection(ctx: &Arc<DaemonCtx>, stream: TcpStream) {
+        let mut peek = [0u8; 8];
+        let mut peeked = stream.peek(&mut peek).unwrap_or(0);
+        if peeked > 0 && peeked < 8 && TUNNEL_MAGIC.starts_with(&peek[..peeked]) {
+            for _ in 0..20 {
+                thread::sleep(Duration::from_millis(10));
+                peeked = stream.peek(&mut peek).unwrap_or(0);
+                if peeked >= 8 || !TUNNEL_MAGIC.starts_with(&peek[..peeked]) {
+                    break;
+                }
+            }
+        }
+        let mut transport = if peeked == 8 && &peek == TUNNEL_MAGIC {
+            let host = ctx.pairing.lock().unwrap().host.clone();
+            match EncryptedStream::server_handshake(stream, &host) {
+                Ok(tun) => LanTransport::Encrypted(tun),
+                Err(_) => return,
+            }
+        } else {
+            LanTransport::Plain(stream)
+        };
+
+        let Ok(req) = read_lan_http_request(&mut transport) else {
             return;
         };
 
         // S10 Decision #26/#27: Ordinary browsers / web pages cannot pair or enter LAN gateway.
-        if req.headers.contains_key("origin") {
-            write_http_response(
-                stream,
+        if req.header_map.contains_key("origin") {
+            write_lan_http_response(
+                &mut transport,
                 &json_err(
                     403,
                     "Forbidden",
@@ -1767,13 +1937,13 @@ mod app {
             return;
         }
         let client_tag = req
-            .headers
+            .header_map
             .get("x-tavern-client")
             .map(String::as_str)
             .unwrap_or("");
         if client_tag != "android-apk" {
-            write_http_response(
-                stream,
+            write_lan_http_response(
+                &mut transport,
                 &json_err(
                     403,
                     "Forbidden",
@@ -1797,14 +1967,14 @@ mod app {
         if segs.len() >= 4 && segs[0] == "lan" && segs[1] == "v1" && segs[2] == "tavern" {
             let env_id = segs[3].to_string();
             let session_token = req
-                .headers
+                .header_map
                 .get("x-tavern-session")
                 .cloned()
                 .unwrap_or_default();
             let snap = ctx.arbiter.snapshot();
             let Some(env_rec) = snap.environments.get(&env_id).cloned() else {
-                write_http_response(
-                    stream,
+                write_lan_http_response(
+                    &mut transport,
                     &json_err(
                         404,
                         "Not Found",
@@ -1822,13 +1992,13 @@ mod app {
                     env_rec.lan_shared,
                     now_unix(),
                 ) {
-                    write_http_response(stream, &json_err(403, "Forbidden", e));
+                    write_lan_http_response(&mut transport, &json_err(403, "Forbidden", e));
                     return;
                 }
             }
             if env_rec.state != EnvLifecycleState::Running {
-                write_http_response(
-                    stream,
+                write_lan_http_response(
+                    &mut transport,
                     &json_err(
                         503,
                         "Service Unavailable",
@@ -1838,7 +2008,8 @@ mod app {
                 return;
             }
             let prefix = format!("/lan/v1/tavern/{env_id}");
-            let rest = raw_target
+            let rest = req
+                .raw_target
                 .strip_prefix(&prefix)
                 .map(|s| if s.is_empty() { "/" } else { s })
                 .unwrap_or("/");
@@ -1846,7 +2017,7 @@ mod app {
             let env_check = env_id.clone();
             let tok_check = session_token.clone();
             if let Err(e) = proxy_to_local_st(
-                stream,
+                transport,
                 &req,
                 env_rec.fixed_port,
                 &env_rec.local_hostname,
@@ -1878,6 +2049,8 @@ mod app {
             return;
         }
 
+        let body_text = req.body_text();
+        let body_trimmed = body_text.trim_start_matches('\u{feff}');
         let resp = match (req.method.as_str(), segs.as_slice()) {
             ("GET", ["lan", "v1", "host-identity"]) => {
                 let pm = ctx.pairing.lock().unwrap();
@@ -1889,22 +2062,75 @@ mod app {
                     "fingerprint": pm.host.fingerprint,
                 }))
             }
+            ("POST", ["lan", "v1", "pairing", "request"]) => {
+                let parsed: PairingClaim = match serde_json::from_str(body_trimmed) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        write_lan_http_response(
+                            &mut transport,
+                            &json_err(
+                                400,
+                                "Bad Request",
+                                CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                            ),
+                        );
+                        return;
+                    }
+                };
+                let submit_res = ctx
+                    .pairing
+                    .lock()
+                    .unwrap()
+                    .submit_pairing_request(parsed, now_unix());
+                match submit_res {
+                    Ok(pending) => {
+                        ctx.persist_pairing();
+                        json_ok(pending)
+                    }
+                    Err(e) => json_err(403, "Forbidden", e),
+                }
+            }
+            ("POST", ["lan", "v1", "pairing", "status"]) => {
+                let parsed: PairingStatusReq = match serde_json::from_str(body_trimmed) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        write_lan_http_response(
+                            &mut transport,
+                            &json_err(
+                                400,
+                                "Bad Request",
+                                CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                            ),
+                        );
+                        return;
+                    }
+                };
+                let pm = ctx.pairing.lock().unwrap();
+                let st =
+                    pm.pairing_status_for_device(&parsed.device_id, &parsed.machine_fingerprint);
+                json_ok(serde_json::json!({
+                    "host_id": pm.host.host_id,
+                    "host_name": pm.host.host_name,
+                    "status": st.status,
+                    "role": st.role,
+                    "request_id": st.request_id,
+                }))
+            }
             ("POST", ["lan", "v1", "auth", "challenge"]) => {
-                let parsed: ChallengeReq =
-                    match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            write_http_response(
-                                stream,
-                                &json_err(
-                                    400,
-                                    "Bad Request",
-                                    CoreError::new(ErrorCode::InvalidJson, e.to_string()),
-                                ),
-                            );
-                            return;
-                        }
-                    };
+                let parsed: ChallengeReq = match serde_json::from_str(body_trimmed) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        write_lan_http_response(
+                            &mut transport,
+                            &json_err(
+                                400,
+                                "Bad Request",
+                                CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                            ),
+                        );
+                        return;
+                    }
+                };
                 match ctx
                     .pairing
                     .lock()
@@ -1916,21 +2142,20 @@ mod app {
                 }
             }
             ("POST", ["lan", "v1", "auth", "verify"]) => {
-                let parsed: ChallengeResponse =
-                    match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            write_http_response(
-                                stream,
-                                &json_err(
-                                    400,
-                                    "Bad Request",
-                                    CoreError::new(ErrorCode::InvalidJson, e.to_string()),
-                                ),
-                            );
-                            return;
-                        }
-                    };
+                let parsed: ChallengeResponse = match serde_json::from_str(body_trimmed) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        write_lan_http_response(
+                            &mut transport,
+                            &json_err(
+                                400,
+                                "Bad Request",
+                                CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                            ),
+                        );
+                        return;
+                    }
+                };
                 let ver_res =
                     ctx.pairing
                         .lock()
@@ -1946,14 +2171,14 @@ mod app {
             }
             ("GET", ["lan", "v1", "environments"]) => {
                 let tok = req
-                    .headers
+                    .header_map
                     .get("x-tavern-session")
                     .map(String::as_str)
                     .unwrap_or("");
                 let pm = ctx.pairing.lock().unwrap();
                 let Some(sess) = pm.sessions.get(tok) else {
-                    write_http_response(
-                        stream,
+                    write_lan_http_response(
+                        &mut transport,
                         &json_err(
                             401,
                             "Unauthorized",
@@ -1963,8 +2188,8 @@ mod app {
                     return;
                 };
                 if now_unix() > sess.expires_at_unix {
-                    write_http_response(
-                        stream,
+                    write_lan_http_response(
+                        &mut transport,
                         &json_err(
                             401,
                             "Unauthorized",
@@ -1974,8 +2199,8 @@ mod app {
                     return;
                 }
                 let Some(dev) = pm.devices.get(&sess.device_id) else {
-                    write_http_response(
-                        stream,
+                    write_lan_http_response(
+                        &mut transport,
                         &json_err(
                             403,
                             "Forbidden",
@@ -1985,8 +2210,8 @@ mod app {
                     return;
                 };
                 if dev.revoked {
-                    write_http_response(
-                        stream,
+                    write_lan_http_response(
+                        &mut transport,
                         &json_err(
                             403,
                             "Forbidden",
@@ -2003,7 +2228,15 @@ mod app {
                         DeviceRole::Standard => rec.lan_shared && dev.allowed_env_ids.contains(&id),
                     };
                     if can_see {
-                        visible.insert(id, serde_json::to_value(rec).unwrap());
+                        let installed = Path::new(&rec.program_root)
+                            .join("stock/server.js")
+                            .is_file()
+                            || Path::new(&rec.program_root).join("server.js").is_file();
+                        let mut val = serde_json::to_value(&rec).unwrap();
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("installed".to_string(), serde_json::json!(installed));
+                        }
+                        visible.insert(id, val);
                     }
                 }
                 json_ok(serde_json::json!({
@@ -2015,7 +2248,7 @@ mod app {
             }
             ("POST", ["lan", "v1", "admin", "environments", env_id, "start"]) => {
                 let tok = req
-                    .headers
+                    .header_map
                     .get("x-tavern-session")
                     .map(String::as_str)
                     .unwrap_or("");
@@ -2033,9 +2266,8 @@ mod app {
                     .map(|d| d.device_id.clone());
                 match auth {
                     Ok(dev_id) => {
-                        let mut v: serde_json::Value =
-                            serde_json::from_str(req.body.trim_start_matches('\u{feff}'))
-                                .unwrap_or_else(|_| serde_json::json!({}));
+                        let mut v: serde_json::Value = serde_json::from_str(body_trimmed)
+                            .unwrap_or_else(|_| serde_json::json!({}));
                         if let Some(obj) = v.as_object_mut() {
                             obj.insert(
                                 "actor_id".to_string(),
@@ -2049,7 +2281,7 @@ mod app {
             }
             ("POST", ["lan", "v1", "admin", "environments", env_id, "stop"]) => {
                 let tok = req
-                    .headers
+                    .header_map
                     .get("x-tavern-session")
                     .map(String::as_str)
                     .unwrap_or("");
@@ -2081,7 +2313,7 @@ mod app {
             }
             ("POST", ["lan", "v1", "admin", "environments", env_id, "toggle-lan-share"]) => {
                 let tok = req
-                    .headers
+                    .header_map
                     .get("x-tavern-session")
                     .map(String::as_str)
                     .unwrap_or("");
@@ -2099,21 +2331,20 @@ mod app {
                     .map(|d| d.device_id.clone());
                 match auth {
                     Ok(dev_id) => {
-                        let parsed: ToggleShareReq =
-                            match serde_json::from_str(req.body.trim_start_matches('\u{feff}')) {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    write_http_response(
-                                        stream,
-                                        &json_err(
-                                            400,
-                                            "Bad Request",
-                                            CoreError::new(ErrorCode::InvalidJson, e.to_string()),
-                                        ),
-                                    );
-                                    return;
-                                }
-                            };
+                        let parsed: ToggleShareReq = match serde_json::from_str(body_trimmed) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                write_lan_http_response(
+                                    &mut transport,
+                                    &json_err(
+                                        400,
+                                        "Bad Request",
+                                        CoreError::new(ErrorCode::InvalidJson, e.to_string()),
+                                    ),
+                                );
+                                return;
+                            }
+                        };
                         let req_id = format!("rshare-{}", random_hex(6));
                         match ctx.arbiter.execute(OperationRequest {
                             request_id: req_id.clone(),
@@ -2135,7 +2366,7 @@ mod app {
             }
             ("GET", ["lan", "v1", "admin", "faults"]) => {
                 let tok = req
-                    .headers
+                    .header_map
                     .get("x-tavern-session")
                     .map(String::as_str)
                     .unwrap_or("");
@@ -2155,7 +2386,7 @@ mod app {
             }
             ("POST", ["lan", "v1", "admin", "shutdown"]) => {
                 let tok = req
-                    .headers
+                    .header_map
                     .get("x-tavern-session")
                     .map(String::as_str)
                     .unwrap_or("");
@@ -2168,12 +2399,11 @@ mod app {
                 match auth {
                     Ok(()) => {
                         let parsed: ShutdownReq =
-                            serde_json::from_str(req.body.trim_start_matches('\u{feff}'))
-                                .unwrap_or(ShutdownReq {
-                                    request_id: None,
-                                    timeout_secs: None,
-                                    confirmed: None,
-                                });
+                            serde_json::from_str(body_trimmed).unwrap_or(ShutdownReq {
+                                request_id: None,
+                                timeout_secs: None,
+                                confirmed: None,
+                            });
                         if parsed.confirmed != Some(true) {
                             json_err(
                                 400,
@@ -2184,7 +2414,7 @@ mod app {
                                 ),
                             )
                         } else {
-                            handle_shutdown(ctx, req.body.trim_start_matches('\u{feff}'))
+                            handle_shutdown(ctx, body_trimmed)
                         }
                     }
                     Err(e) => json_err(403, "Forbidden", e),
@@ -2199,7 +2429,7 @@ mod app {
                 ),
             ),
         };
-        write_http_response(stream, &resp);
+        write_lan_http_response(&mut transport, &resp);
     }
 
     pub fn run() -> ExitCode {
@@ -2389,6 +2619,20 @@ mod app {
         if let Some(bind) = lan_bind {
             if let Err(e) = ensure_lan_listener(&ctx, &bind) {
                 eprintln!("Warning: LAN listener failed to bind: {e}");
+            }
+        } else {
+            let has_paired_or_pending = {
+                let pm = ctx.pairing.lock().unwrap();
+                pm.devices.values().any(|d| !d.revoked)
+                    || pm
+                        .pending_requests
+                        .values()
+                        .any(|r| r.status == PendingPairingStatus::Pending)
+            };
+            if has_paired_or_pending {
+                if let Err(e) = ensure_lan_listener_default(&ctx) {
+                    eprintln!("Warning: auto LAN listener failed to bind: {e}");
+                }
             }
         }
 

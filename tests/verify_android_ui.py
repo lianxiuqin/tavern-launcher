@@ -10,6 +10,7 @@ window.TavernAndroidBridge = {
   isSystemDark: () => window.night,
   importOfflineBundle: id => window.imported = id,
   openTavern: (id, origin) => window.opened = [id, origin],
+  openExternalBrowser: url => window.externalBrowserUrl = url,
   callApi(method, path, body) {
     const req = JSON.parse(body);
     if (method === 'POST') {
@@ -83,6 +84,15 @@ def main(apk):
         page.click("[data-id=main][data-act=start]")
         page.click("[data-id=main][data-act=open]")
         assert page.evaluate("opened") == ["main", "http://st-main.localhost:8000"]
+        page.click("[data-tab=settings]")
+        assert page.locator("#androidSettings").is_visible()
+        page.click("[data-open-mode=browser]")
+        page.click("[data-tab=environments]")
+        page.click("[data-id=main][data-act=open]")
+        assert page.evaluate("externalBrowserUrl") == "http://st-main.localhost:8000/"
+        page.click("[data-tab=settings]")
+        page.click("[data-open-mode=webview]")
+        page.click("[data-tab=environments]")
         page.click("[data-id=test][data-act=start]")
         page.click("[data-act=run]")
         assert page.locator("[data-id=test][data-act=open]").is_visible()

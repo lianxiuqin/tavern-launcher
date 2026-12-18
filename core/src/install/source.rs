@@ -1,6 +1,8 @@
 //! Reproduce the pinned b1 stock tree from the official release archive and
 //! integrity-locked production tarballs, without invoking npm or lifecycle scripts.
-use super::{download, invalid, phase, progress, storage};
+use super::{
+    download_with_policy, invalid, phase, progress, storage, DownloadError, DownloadPolicy,
+};
 use crate::bundle::{compute_files_digest, hash_file_sha256};
 use crate::error::CoreError;
 use crate::manifest::BundleManifest;
@@ -20,83 +22,143 @@ use std::time::{Duration, Instant};
 const SOURCE_BYTES: u64 = 38439217;
 const SOURCE_HASH: &str = "22dfde5b0476dcefba9ca05eaea6670528c3a810db214f17fcb0d6c259588530";
 const PREFIX: &str = "SillyTavern-1.19.1/";
-const GITHUB: &str = "https://codeload.github.com/SillyTavern/SillyTavern/zip/refs/tags/1.19.1";
-const GITCLONE: &str =
-    "https://gitclone.com/github.com/SillyTavern/SillyTavern/archive/refs/tags/1.19.1.zip";
+const LOW_SPEED_THRESHOLD_BPS: u64 = 150 * 1024;
 const NPM: &str = "https://registry.npmjs.org/";
 const MIRROR: &str = "https://registry.npmmirror.com/";
 
-// GitClone is a Git mirror, not a guaranteed ZIP host. If Git for Windows
-// is already installed, ask it for the pinned tag without checking out files,
-// running filters, or accepting the mirror's potentially stale default branch.
-#[cfg(windows)]
-fn gitclone(cache: &Path) -> Option<PathBuf> {
-    use rand_core::{OsRng, RngCore};
-    use std::os::windows::process::CommandExt;
-    use std::process::{Command, Stdio};
-    const COMMIT: &str = "82b64a45c34facbc98ff4b9f33c067d3ccab6a17";
-    let git = PathBuf::from(std::env::var_os("ProgramFiles")?).join("Git/cmd/git.exe");
-    if !git.is_file() {
-        return None;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MirrorNode {
+    name: &'static str,
+    url: &'static str,
+}
+
+const GITHUB: MirrorNode = MirrorNode {
+    name: "GitHub",
+    url: "https://codeload.github.com/SillyTavern/SillyTavern/zip/refs/tags/1.19.1",
+};
+const EDGEONE: MirrorNode = MirrorNode {
+    name: "EdgeOne 镜像",
+    url: "https://edgeone.gh-proxy.org/https://github.com/SillyTavern/SillyTavern/archive/refs/tags/1.19.1.zip",
+};
+const CDN: MirrorNode = MirrorNode {
+    name: "CDN 镜像",
+    url: "https://cdn.gh-proxy.org/https://github.com/SillyTavern/SillyTavern/archive/refs/tags/1.19.1.zip",
+};
+const GH_PROXY: MirrorNode = MirrorNode {
+    name: "GH-Proxy 镜像",
+    url: "https://gh-proxy.org/https://github.com/SillyTavern/SillyTavern/archive/refs/tags/1.19.1.zip",
+};
+
+fn ordered_nodes(mirror: bool) -> [MirrorNode; 4] {
+    if mirror {
+        [EDGEONE, CDN, GH_PROXY, GITHUB]
+    } else {
+        [GITHUB, EDGEONE, CDN, GH_PROXY]
     }
-    let repo = cache.join(format!(".clone-{:016x}", OsRng.next_u64()));
-    fs::create_dir(&repo).ok()?;
-    let result = (|| {
-        let run = |args: &[&str]| {
-            Command::new(&git)
-                .current_dir(&repo)
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "NUL")
-                .args([
-                    "-c",
-                    "http.lowSpeedLimit=1024",
-                    "-c",
-                    "http.lowSpeedTime=12",
-                    "-c",
-                    "credential.interactive=false",
-                ])
-                .args(args)
-                .creation_flags(0x0800_0000)
-                .stdin(Stdio::null())
-                .output()
-                .ok()
-                .filter(|v| v.status.success())
-        };
-        run(&[
-            "clone",
-            "--bare",
-            "--depth=1",
-            "--single-branch",
-            "--branch",
-            "1.19.1",
-            "https://gitclone.com/github.com/SillyTavern/SillyTavern.git",
-            ".",
-        ])?;
-        let head = run(&["rev-parse", "HEAD"])?;
-        if String::from_utf8_lossy(&head.stdout).trim() != COMMIT {
-            return None;
-        }
-        run(&[
-            "-c",
-            "core.autocrlf=false",
-            "archive",
-            "--format=zip",
-            "--prefix=SillyTavern-1.19.1/",
-            "-o",
-            "release.zip",
-            COMMIT,
-        ])?;
-        let archive = cache.join("git-1.19.1.zip");
-        fs::rename(repo.join("release.zip"), &archive).ok()?;
-        Some(archive)
-    })();
-    let _ = fs::remove_dir_all(repo);
-    result
 }
 
 pub(super) fn cached(cache: &Path) -> bool {
     cache.join("source-1.19.1.zip").is_file() && cache.join("deps-b1.complete").is_file()
+}
+
+fn fetch_with_gear_shift(
+    nodes: &[MirrorNode],
+    file: &Path,
+    tmp: &Path,
+    total: u64,
+    expected_hash: &str,
+    fast_policy: DownloadPolicy,
+    unlimited_policy: DownloadPolicy,
+) -> Result<PathBuf, CoreError> {
+    let mut reason = String::new();
+    let mut slow_candidates: Vec<(MirrorNode, u64)> = Vec::new();
+    let mut attempt = 0usize;
+
+    for (idx, node) in nodes.iter().copied().enumerate() {
+        attempt += 1;
+        let is_last_without_fallback = idx + 1 == nodes.len() && slow_candidates.is_empty();
+        let policy = if is_last_without_fallback {
+            unlimited_policy
+        } else {
+            fast_policy
+        };
+        progress(|j| {
+            j.attempt = attempt;
+            j.provider = node.name;
+            j.total = total;
+        });
+        match download_with_policy(node.url, tmp, total, policy) {
+            Ok(()) => {
+                phase("verifying");
+                if hash_file_sha256(tmp)?.1 == expected_hash {
+                    progress(|j| j.notice = None);
+                    fs::rename(tmp, file).map_err(storage)?;
+                    return Ok(file.to_path_buf());
+                }
+                let _ = fs::remove_file(tmp);
+                reason = format!("{} 返回的发行源码校验不一致。", node.name);
+                progress(|j| j.notice = Some(reason.clone()));
+            }
+            Err(DownloadError::Slow { avg_bps, message }) => {
+                slow_candidates.push((node, avg_bps));
+                let next_hint = nodes
+                    .get(idx + 1)
+                    .map(|n| format!("自动切换至 {}", n.name))
+                    .unwrap_or_else(|| "准备选择实测最快节点继续".to_string());
+                reason = message;
+                progress(|j| {
+                    j.notice = Some(format!(
+                        "{} 速率偏低（{} KB/s），{}",
+                        node.name,
+                        avg_bps / 1024,
+                        next_hint
+                    ));
+                });
+            }
+            Err(DownloadError::Failed(msg)) => {
+                reason = format!("{}：{}", node.name, msg);
+                if let Some(next) = nodes.get(idx + 1) {
+                    progress(|j| {
+                        j.notice = Some(format!("{} 暂不可用，切换至 {}", node.name, next.name));
+                    });
+                }
+            }
+        }
+    }
+
+    // Weak-network fallback: if every node triggered low-speed gear shift, finish on the fastest measured node.
+    if let Some((best_node, best_bps)) = slow_candidates.into_iter().max_by_key(|(_, bps)| *bps) {
+        attempt += 1;
+        progress(|j| {
+            j.attempt = attempt;
+            j.provider = best_node.name;
+            j.total = total;
+            j.notice = Some(format!(
+                "弱网兜底：使用实测较快的 {}（约 {} KB/s）继续下载",
+                best_node.name,
+                best_bps / 1024
+            ));
+        });
+        match download_with_policy(best_node.url, tmp, total, unlimited_policy) {
+            Ok(()) => {
+                phase("verifying");
+                if hash_file_sha256(tmp)?.1 == expected_hash {
+                    progress(|j| j.notice = None);
+                    fs::rename(tmp, file).map_err(storage)?;
+                    return Ok(file.to_path_buf());
+                }
+                let _ = fs::remove_file(tmp);
+                reason = format!("{} 返回的发行源码校验不一致。", best_node.name);
+            }
+            Err(err) => {
+                reason = format!("{}：{}", best_node.name, err.message());
+            }
+        }
+    }
+
+    Err(invalid(format!(
+        "无法获取官方 1.19.1 源码：{reason} 可稍后重试或离线导入。"
+    )))
 }
 
 fn source_archive(cache: &Path, mirror: bool) -> Result<PathBuf, CoreError> {
@@ -105,44 +167,25 @@ fn source_archive(cache: &Path, mirror: bool) -> Result<PathBuf, CoreError> {
     if file.is_file() && hash_file_sha256(&file)?.1 == SOURCE_HASH {
         return Ok(file);
     }
-    let git_archive = cache.join("git-1.19.1.zip");
-    if git_archive.is_file() {
-        return Ok(git_archive);
-    }
-    let mut reason = String::new();
-    let urls = if mirror {
-        [GITCLONE, GITHUB, GITHUB]
-    } else {
-        [GITHUB, GITCLONE, GITHUB]
+    let nodes = ordered_nodes(mirror);
+    let fast_policy = DownloadPolicy {
+        connect_timeout: Duration::from_secs(8),
+        response_timeout: Duration::from_secs(12),
+        read_timeout: Duration::from_secs(15),
+        min_rate_bps: Some(LOW_SPEED_THRESHOLD_BPS),
+        warmup: Duration::from_secs(5),
+        window: Duration::from_secs(5),
     };
-    for (attempt, url) in urls.into_iter().enumerate() {
-        progress(|j| {
-            j.attempt = attempt + 1;
-            j.provider = if url == GITHUB { "GitHub" } else { "GitClone" };
-            j.total = SOURCE_BYTES;
-        });
-        #[cfg(windows)]
-        if url == GITCLONE {
-            phase("cloning");
-            if let Some(archive) = gitclone(cache) {
-                return Ok(archive);
-            }
-        }
-        if let Err(msg) = download(url, &tmp, SOURCE_BYTES) {
-            reason = msg;
-            continue;
-        }
-        phase("verifying");
-        if hash_file_sha256(&tmp)?.1 == SOURCE_HASH {
-            fs::rename(&tmp, &file).map_err(storage)?;
-            return Ok(file);
-        }
-        fs::remove_file(&tmp).map_err(storage)?;
-        reason = "发行源码校验不一致。".into();
-    }
-    Err(invalid(format!(
-        "无法获取官方 1.19.1 源码：{reason} 可稍后重试或离线导入。"
-    )))
+    let unlimited_policy = DownloadPolicy::default();
+    fetch_with_gear_shift(
+        &nodes,
+        &file,
+        &tmp,
+        SOURCE_BYTES,
+        SOURCE_HASH,
+        fast_policy,
+        unlimited_policy,
+    )
 }
 
 struct Tree<'a> {
@@ -425,4 +468,137 @@ pub(super) fn assemble(
     }
     fs::write(cache.join("deps-b1.complete"), m.sha256.as_bytes()).map_err(storage)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    #[test]
+    fn mirror_order_removes_gitclone_and_sets_primary_plus_two_backups() {
+        let official_first = ordered_nodes(false);
+        assert_eq!(
+            official_first.map(|n| n.name),
+            ["GitHub", "EdgeOne 镜像", "CDN 镜像", "GH-Proxy 镜像"]
+        );
+        let mirror_first = ordered_nodes(true);
+        assert_eq!(
+            mirror_first.map(|n| n.name),
+            ["EdgeOne 镜像", "CDN 镜像", "GH-Proxy 镜像", "GitHub"]
+        );
+        for node in official_first {
+            assert!(!node.url.contains("gitclone.com"));
+        }
+    }
+
+    #[test]
+    fn low_speed_triggers_gear_shift_to_fast_mirror() {
+        let payload = vec![0x5Au8; 64 * 1024];
+        let expected_hash = hex::encode(Sha256::digest(&payload));
+
+        // Node 1: slow server (~20 KB/s)
+        let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_hits = Arc::new(AtomicUsize::new(0));
+        let slow_hits_bg = Arc::clone(&slow_hits);
+        let slow_payload = payload.clone();
+        let slow_handle = thread::spawn(move || {
+            if let Ok((mut s, _)) = slow_listener.accept() {
+                slow_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 1024];
+                let _ = s.read(&mut req_buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    slow_payload.len()
+                );
+                let _ = s.write_all(head.as_bytes());
+                for chunk in slow_payload.chunks(2048) {
+                    if s.write_all(chunk).is_err() {
+                        break;
+                    }
+                    let _ = s.flush();
+                    thread::sleep(Duration::from_millis(80));
+                }
+            }
+        });
+
+        // Node 2: fast server (supports 200 full body even when Range is sent)
+        let fast_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fast_addr = fast_listener.local_addr().unwrap();
+        let fast_hits = Arc::new(AtomicUsize::new(0));
+        let fast_hits_bg = Arc::clone(&fast_hits);
+        let fast_payload = payload.clone();
+        let fast_handle = thread::spawn(move || {
+            if let Ok((mut s, _)) = fast_listener.accept() {
+                fast_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut req_buf = [0u8; 1024];
+                let _ = s.read(&mut req_buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    fast_payload.len()
+                );
+                let _ = s.write_all(head.as_bytes());
+                let _ = s.write_all(&fast_payload);
+                let _ = s.flush();
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "tavern-gear-shift-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("out.zip");
+        let tmp = dir.join("out.part");
+
+        let slow_url: &'static str =
+            Box::leak(format!("http://{slow_addr}/slow.zip").into_boxed_str());
+        let fast_url: &'static str =
+            Box::leak(format!("http://{fast_addr}/fast.zip").into_boxed_str());
+        let nodes = [
+            MirrorNode {
+                name: "SlowPrimary",
+                url: slow_url,
+            },
+            MirrorNode {
+                name: "FastBackup",
+                url: fast_url,
+            },
+        ];
+        let fast_policy = DownloadPolicy {
+            connect_timeout: Duration::from_secs(3),
+            response_timeout: Duration::from_secs(3),
+            read_timeout: Duration::from_secs(3),
+            min_rate_bps: Some(150 * 1024),
+            warmup: Duration::from_millis(120),
+            window: Duration::from_millis(200),
+        };
+
+        let result = fetch_with_gear_shift(
+            &nodes,
+            &file,
+            &tmp,
+            payload.len() as u64,
+            &expected_hash,
+            fast_policy,
+            DownloadPolicy::default(),
+        )
+        .expect("should switch from slow primary to fast backup");
+        assert_eq!(result, file);
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fast_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(fs::read(&file).unwrap(), payload);
+
+        let _ = slow_handle.join();
+        let _ = fast_handle.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

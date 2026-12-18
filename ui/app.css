@@ -261,6 +261,12 @@ main {
 .top {
   margin-bottom: 26px;
 }
+#deviceMainView .top.split {
+  flex-wrap: wrap;
+}
+#devicesTitle {
+  white-space: nowrap;
+}
 .count {
   font-size: 14px;
   color: var(--muted);
@@ -834,4 +840,151 @@ dialog form label {
 }
 dialog form input {
   padding: 9px 10px;
+}
+.install-notice {
+  margin-top: 6px;
+  color: var(--brown);
+  font-size: 12px;
+}
+.qr-wrap {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 14px;
+  background: var(--soft);
+  border-radius: 16px;
+  margin: 8px 0 12px;
+}
+.qr-svg {
+  width: min(240px, 72vw);
+  height: min(240px, 72vw);
+  border-radius: 10px;
+  background: #ffffff;
+  box-shadow: 0 2px 10px #00000014;
+  stroke: none;
+}
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: var(--soft);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.pill.online {
+  background: var(--leaf);
+  color: var(--green);
+}
+.pill.pending {
+  background: var(--tint);
+  color: var(--brown);
+}
+.pill.revoked {
+  background: #ad372d1c;
+  color: var(--danger);
+}
+.device-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px;
+  flex-wrap: wrap;
+}
+.device-item + .device-item {
+  border-top: 1px solid var(--line);
+}
+.device-main {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.device-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-weight: 600;
+  font-size: 15px;
+}
+.device-sub {
+  font-size: 13px;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.device-ops {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.device-ops button {
+  min-height: 36px;
+  padding: 0 12px;
+  font-size: 13px;
+}
+.pending-box {
+  margin-bottom: 18px;
+  border: 1px solid var(--hot);
+}
+.pending-head {
+  padding: 12px 18px;
+  background: var(--tint);
+  color: var(--brown);
+  font-size: 13px;
+  font-weight: 650;
+}
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 4px;
+  font-size: 14px;
+}
+.check-row input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--hot);
+}
+.addr-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  flex-wrap: wrap;
+}
+.addr-bar select {
+  width: auto;
+  min-width: 190px;
+  margin-top: 0;
+  padding: 7px 10px;
+  font-size: 13px;
+}
+.remote-card {
+  padding: 18px 20px;
+  display: grid;
+  gap: 12px;
+}
+.remote-card + .remote-card {
+  border-top: 1px solid var(--line);
+}
+.code-box {
+  width: 100%;
+  min-height: 84px;
+  font: 12px/1.45 ui-monospace, Consolas, monospace;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  color: var(--ink);
+  resize: vertical;
 }

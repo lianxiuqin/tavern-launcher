@@ -66,6 +66,8 @@ pub struct PairingInvitation {
     pub host_public_key_base64: String,
     pub host_fingerprint: String,
     pub lan_addr: String,
+    #[serde(default)]
+    pub candidate_addrs: Vec<String>,
     pub one_time_secret_base64: String,
     pub expires_at_unix: u64,
     #[serde(default)]
@@ -80,7 +82,37 @@ pub struct PairingClaim {
     pub device_id: String,
     pub device_name: String,
     pub device_public_key_base64: String,
+    #[serde(default)]
+    pub machine_fingerprint: String,
     pub proof_signature_base64: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingPairingStatus {
+    Pending,
+    Approved,
+    Rejected,
+}
+
+/// Two-step pairing request waiting for desktop user confirmation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingPairingRequest {
+    pub request_id: String,
+    pub invite_id: String,
+    pub claim: PairingClaim,
+    pub device_fingerprint: String,
+    pub submitted_at_unix: u64,
+    pub status: PendingPairingStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DevicePairingStatus {
+    pub status: String, // "paired" | "pending" | "revoked" | "not_paired"
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<DeviceRole>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 /// Paired device record persisted on desktop daemon (private key stays strictly on Android APK).
@@ -90,6 +122,8 @@ pub struct PairedDevice {
     pub device_name: String,
     pub device_public_key_base64: String,
     pub fingerprint: String,
+    #[serde(default)]
+    pub machine_fingerprint: String,
     pub role: DeviceRole,
     pub allowed_env_ids: BTreeSet<String>,
     pub revoked: bool,
@@ -110,6 +144,8 @@ pub struct AuthChallenge {
 pub struct ChallengeResponse {
     pub challenge_id: String,
     pub device_id: String,
+    #[serde(default)]
+    pub machine_fingerprint: String,
     pub signature_base64: String,
 }
 
@@ -181,6 +217,31 @@ pub fn verify_host_identity_pin(
     Ok(())
 }
 
+/// Computes a privacy-preserving, OTA-stable machine fingerprint from device hardware traits + local salt.
+pub fn compute_machine_fingerprint(
+    android_id: &str,
+    manufacturer: &str,
+    model: &str,
+    device: &str,
+    hardware: &str,
+    local_salt: &str,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(b"tavern-machine-fp-v1\n");
+    for part in [
+        android_id,
+        manufacturer,
+        model,
+        device,
+        hardware,
+        local_salt,
+    ] {
+        h.update(part.trim().as_bytes());
+        h.update(b"\n");
+    }
+    hex::encode(h.finalize())
+}
+
 /// Builds a client pairing proof signed by the Android device's private Ed25519 key.
 pub fn create_pairing_claim(
     invite: &PairingInvitation,
@@ -188,7 +249,19 @@ pub fn create_pairing_claim(
     device_name: impl Into<String>,
     device_secret_b64: &str,
 ) -> Result<PairingClaim, CoreError> {
+    create_pairing_claim_with_fingerprint(invite, device_id, device_name, "", device_secret_b64)
+}
+
+/// Builds a client pairing proof binding both Ed25519 identity and machine fingerprint.
+pub fn create_pairing_claim_with_fingerprint(
+    invite: &PairingInvitation,
+    device_id: impl Into<String>,
+    device_name: impl Into<String>,
+    machine_fingerprint: impl Into<String>,
+    device_secret_b64: &str,
+) -> Result<PairingClaim, CoreError> {
     let device_id = device_id.into();
+    let machine_fingerprint = machine_fingerprint.into();
     let signing = decode_signing_key(device_secret_b64)?;
     let device_pub_b64 = BASE64_STANDARD.encode(signing.verifying_key().to_bytes());
     let payload = pairing_claim_payload(
@@ -197,6 +270,7 @@ pub fn create_pairing_claim(
         &invite.host_id,
         &device_id,
         &invite.one_time_secret_base64,
+        &machine_fingerprint,
     );
     let sig = signing.sign(payload.as_bytes());
     Ok(PairingClaim {
@@ -205,6 +279,7 @@ pub fn create_pairing_claim(
         device_id,
         device_name: device_name.into(),
         device_public_key_base64: device_pub_b64,
+        machine_fingerprint,
         proof_signature_base64: BASE64_STANDARD.encode(sig.to_bytes()),
     })
 }
@@ -214,17 +289,29 @@ pub fn sign_auth_challenge(
     challenge: &AuthChallenge,
     device_secret_b64: &str,
 ) -> Result<ChallengeResponse, CoreError> {
+    sign_auth_challenge_with_fingerprint(challenge, "", device_secret_b64)
+}
+
+/// Signs an authentication challenge binding the device's machine fingerprint.
+pub fn sign_auth_challenge_with_fingerprint(
+    challenge: &AuthChallenge,
+    machine_fingerprint: impl Into<String>,
+    device_secret_b64: &str,
+) -> Result<ChallengeResponse, CoreError> {
+    let machine_fingerprint = machine_fingerprint.into();
     let signing = decode_signing_key(device_secret_b64)?;
     let payload = challenge_payload(
         &challenge.challenge_id,
         &challenge.host_id,
         &challenge.device_id,
         &challenge.nonce_base64,
+        &machine_fingerprint,
     );
     let sig = signing.sign(payload.as_bytes());
     Ok(ChallengeResponse {
         challenge_id: challenge.challenge_id.clone(),
         device_id: challenge.device_id.clone(),
+        machine_fingerprint,
         signature_base64: BASE64_STANDARD.encode(sig.to_bytes()),
     })
 }
@@ -234,6 +321,8 @@ pub fn sign_auth_challenge(
 pub struct PairingManager {
     pub host: HostIdentity,
     pub invites: BTreeMap<String, PairingInvitation>,
+    #[serde(default)]
+    pub pending_requests: BTreeMap<String, PendingPairingRequest>,
     pub devices: BTreeMap<String, PairedDevice>,
     pub challenges: BTreeMap<String, AuthChallenge>,
     pub sessions: BTreeMap<String, ActiveSession>,
@@ -244,6 +333,7 @@ impl PairingManager {
         Self {
             host,
             invites: BTreeMap::new(),
+            pending_requests: BTreeMap::new(),
             devices: BTreeMap::new(),
             challenges: BTreeMap::new(),
             sessions: BTreeMap::new(),
@@ -256,6 +346,22 @@ impl PairingManager {
         now_unix: u64,
         ttl_secs: u64,
     ) -> PairingInvitation {
+        let addr = lan_addr.into();
+        let candidates = if addr.is_empty() {
+            Vec::new()
+        } else {
+            vec![addr.clone()]
+        };
+        self.create_invitation_with_candidates(addr, candidates, now_unix, ttl_secs)
+    }
+
+    pub fn create_invitation_with_candidates(
+        &mut self,
+        lan_addr: impl Into<String>,
+        candidate_addrs: Vec<String>,
+        now_unix: u64,
+        ttl_secs: u64,
+    ) -> PairingInvitation {
         let invite = PairingInvitation {
             protocol_version: PAIRING_PROTOCOL_VERSION,
             invite_id: format!("inv-{}", random_hex(8)),
@@ -264,6 +370,7 @@ impl PairingManager {
             host_public_key_base64: self.host.public_key_base64.clone(),
             host_fingerprint: self.host.fingerprint.clone(),
             lan_addr: lan_addr.into(),
+            candidate_addrs,
             one_time_secret_base64: random_b64(24),
             expires_at_unix: now_unix.saturating_add(ttl_secs),
             consumed: false,
@@ -273,18 +380,14 @@ impl PairingManager {
         invite
     }
 
-    /// Completes pairing after desktop user confirms device identity and role.
-    /// Decision #26: `grant_admin` MUST default to `false` on desktop UI.
-    pub fn confirm_pairing(
-        &mut self,
+    fn verify_claim_against_invite(
+        &self,
         claim: &PairingClaim,
-        grant_admin: bool,
-        initial_allowed_envs: BTreeSet<String>,
         now_unix: u64,
-    ) -> Result<PairedDevice, CoreError> {
+    ) -> Result<(), CoreError> {
         let invite = self
             .invites
-            .get_mut(&claim.invite_id)
+            .get(&claim.invite_id)
             .ok_or_else(|| CoreError::new(ErrorCode::PairingInviteExpired, "配对邀请不存在"))?;
         if invite.consumed {
             return Err(CoreError::new(
@@ -298,7 +401,6 @@ impl PairingManager {
                 "配对二维码已过期，请重新生成",
             ));
         }
-
         let verifying = decode_verifying_key(&claim.device_public_key_base64)?;
         let sig = decode_signature(&claim.proof_signature_base64)?;
         let payload = pairing_claim_payload(
@@ -307,17 +409,183 @@ impl PairingManager {
             &invite.host_id,
             &claim.device_id,
             &invite.one_time_secret_base64,
+            &claim.machine_fingerprint,
         );
         verifying
             .verify(payload.as_bytes(), &sig)
-            .map_err(|_| CoreError::new(ErrorCode::SignatureInvalid, "设备配对签名校验失败"))?;
+            .map_err(|_| CoreError::new(ErrorCode::SignatureInvalid, "设备配对签名校验失败"))
+    }
 
-        invite.consumed = true;
+    /// Step 1 of two-step QR pairing: phone submits signed claim, queued for desktop confirmation.
+    pub fn submit_pairing_request(
+        &mut self,
+        claim: PairingClaim,
+        now_unix: u64,
+    ) -> Result<PendingPairingRequest, CoreError> {
+        // Idempotent retry if the exact same device already submitted a pending request for this invite.
+        if let Some(existing) = self.pending_requests.values().find(|r| {
+            r.invite_id == claim.invite_id
+                && r.claim.device_id == claim.device_id
+                && r.status == PendingPairingStatus::Pending
+        }) {
+            return Ok(existing.clone());
+        }
+        self.verify_claim_against_invite(&claim, now_unix)?;
+        if let Some(invite) = self.invites.get_mut(&claim.invite_id) {
+            invite.consumed = true;
+        }
+        let req = PendingPairingRequest {
+            request_id: format!("pr-{}", random_hex(8)),
+            invite_id: claim.invite_id.clone(),
+            device_fingerprint: pubkey_fingerprint(&claim.device_public_key_base64),
+            claim,
+            submitted_at_unix: now_unix,
+            status: PendingPairingStatus::Pending,
+        };
+        self.pending_requests
+            .insert(req.request_id.clone(), req.clone());
+        Ok(req)
+    }
+
+    /// Step 2 of two-step QR pairing: desktop approves a pending request with explicit role & envs.
+    pub fn approve_pending_request(
+        &mut self,
+        request_id: &str,
+        grant_admin: bool,
+        initial_allowed_envs: BTreeSet<String>,
+        now_unix: u64,
+    ) -> Result<PairedDevice, CoreError> {
+        let req = self.pending_requests.get_mut(request_id).ok_or_else(|| {
+            CoreError::new(ErrorCode::PairingInviteExpired, "待确认配对请求不存在")
+        })?;
+        if req.status != PendingPairingStatus::Pending {
+            return Err(CoreError::new(
+                ErrorCode::PairingInviteUsed,
+                "该配对请求已处理",
+            ));
+        }
+        req.status = PendingPairingStatus::Approved;
+        let claim = req.claim.clone();
+        let device = PairedDevice {
+            device_id: claim.device_id.clone(),
+            device_name: claim.device_name,
+            device_public_key_base64: claim.device_public_key_base64.clone(),
+            fingerprint: pubkey_fingerprint(&claim.device_public_key_base64),
+            machine_fingerprint: claim.machine_fingerprint,
+            role: if grant_admin {
+                DeviceRole::Admin
+            } else {
+                DeviceRole::Standard
+            },
+            allowed_env_ids: initial_allowed_envs,
+            revoked: false,
+            paired_at_unix: now_unix,
+        };
+        self.sessions.retain(|_, s| s.device_id != device.device_id);
+        self.devices
+            .insert(device.device_id.clone(), device.clone());
+        Ok(device)
+    }
+
+    /// Step 2 rejection: desktop declines a pending request.
+    pub fn reject_pending_request(&mut self, request_id: &str) -> Result<(), CoreError> {
+        let req = self.pending_requests.get_mut(request_id).ok_or_else(|| {
+            CoreError::new(ErrorCode::PairingInviteExpired, "待确认配对请求不存在")
+        })?;
+        req.status = PendingPairingStatus::Rejected;
+        Ok(())
+    }
+
+    /// Queries the live pairing state of a device (for phone status polling).
+    pub fn pairing_status_for_device(
+        &self,
+        device_id: &str,
+        machine_fingerprint: &str,
+    ) -> DevicePairingStatus {
+        if let Some(pending) = self
+            .pending_requests
+            .values()
+            .filter(|r| r.claim.device_id == device_id && r.status == PendingPairingStatus::Pending)
+            .max_by_key(|r| r.submitted_at_unix)
+        {
+            return DevicePairingStatus {
+                status: "pending".to_string(),
+                role: None,
+                request_id: Some(pending.request_id.clone()),
+            };
+        }
+        if let Some(dev) = self.devices.get(device_id) {
+            if dev.revoked {
+                return DevicePairingStatus {
+                    status: "revoked".to_string(),
+                    role: None,
+                    request_id: None,
+                };
+            }
+            if !dev.machine_fingerprint.is_empty()
+                && !machine_fingerprint.is_empty()
+                && dev.machine_fingerprint != machine_fingerprint
+            {
+                return DevicePairingStatus {
+                    status: "revoked".to_string(),
+                    role: None,
+                    request_id: None,
+                };
+            }
+            return DevicePairingStatus {
+                status: "paired".to_string(),
+                role: Some(dev.role),
+                request_id: None,
+            };
+        }
+        DevicePairingStatus {
+            status: "not_paired".to_string(),
+            role: None,
+            request_id: None,
+        }
+    }
+
+    /// Updates a paired device's role (Standard <-> Admin) and refreshes active sessions.
+    pub fn set_device_role(
+        &mut self,
+        device_id: &str,
+        role: DeviceRole,
+    ) -> Result<PairedDevice, CoreError> {
+        let dev = self
+            .devices
+            .get_mut(device_id)
+            .ok_or_else(|| CoreError::new(ErrorCode::DeviceNotPaired, "设备尚未配对"))?;
+        if dev.revoked {
+            return Err(CoreError::new(ErrorCode::DeviceRevoked, "设备已被撤销"));
+        }
+        dev.role = role;
+        for s in self.sessions.values_mut() {
+            if s.device_id == device_id {
+                s.role = role;
+            }
+        }
+        Ok(dev.clone())
+    }
+
+    /// Completes pairing after desktop user confirms device identity and role.
+    /// Decision #26: `grant_admin` MUST default to `false` on desktop UI.
+    pub fn confirm_pairing(
+        &mut self,
+        claim: &PairingClaim,
+        grant_admin: bool,
+        initial_allowed_envs: BTreeSet<String>,
+        now_unix: u64,
+    ) -> Result<PairedDevice, CoreError> {
+        self.verify_claim_against_invite(claim, now_unix)?;
+        if let Some(invite) = self.invites.get_mut(&claim.invite_id) {
+            invite.consumed = true;
+        }
         let device = PairedDevice {
             device_id: claim.device_id.clone(),
             device_name: claim.device_name.clone(),
             device_public_key_base64: claim.device_public_key_base64.clone(),
             fingerprint: pubkey_fingerprint(&claim.device_public_key_base64),
+            machine_fingerprint: claim.machine_fingerprint.clone(),
             role: if grant_admin {
                 DeviceRole::Admin
             } else {
@@ -396,6 +664,14 @@ impl PairingManager {
         if dev.revoked {
             return Err(CoreError::new(ErrorCode::DeviceRevoked, "设备已被撤销授权"));
         }
+        if !dev.machine_fingerprint.is_empty()
+            && dev.machine_fingerprint != resp.machine_fingerprint
+        {
+            return Err(CoreError::new(
+                ErrorCode::SignatureInvalid,
+                "设备机器码指纹不匹配，拒绝跨设备复用凭据",
+            ));
+        }
 
         let verifying = decode_verifying_key(&dev.device_public_key_base64)?;
         let sig = decode_signature(&resp.signature_base64)?;
@@ -404,6 +680,7 @@ impl PairingManager {
             &ch.host_id,
             &ch.device_id,
             &ch.nonce_base64,
+            &resp.machine_fingerprint,
         );
         verifying
             .verify(payload.as_bytes(), &sig)
@@ -501,13 +778,8 @@ impl PairingManager {
 
         match dev.role {
             DeviceRole::Admin => {
-                // Admin can manage ALL environments (even unshared); entering tavern still respects LAN share toggle.
-                if action == RemoteAction::EnterTavern && !env_lan_shared {
-                    return Err(CoreError::new(
-                        ErrorCode::LanSharingDisabled,
-                        "该环境未开启局域网共享（管理员可先在管理页开启共享）",
-                    ));
-                }
+                // Admin can view, start/stop, and connect to ALL desktop ST environments
+                // even when LAN sharing is disabled for Standard devices.
                 Ok(dev)
             }
             DeviceRole::Standard => match action {
@@ -544,8 +816,15 @@ fn pairing_claim_payload(
     host_id: &str,
     device_id: &str,
     secret_b64: &str,
+    machine_fingerprint: &str,
 ) -> String {
-    format!("tavern-pair-v{proto}\n{invite_id}\n{host_id}\n{device_id}\n{secret_b64}\n")
+    if machine_fingerprint.is_empty() {
+        format!("tavern-pair-v{proto}\n{invite_id}\n{host_id}\n{device_id}\n{secret_b64}\n")
+    } else {
+        format!(
+            "tavern-pair-v{proto}\n{invite_id}\n{host_id}\n{device_id}\n{secret_b64}\n{machine_fingerprint}\n"
+        )
+    }
 }
 
 fn challenge_payload(
@@ -553,8 +832,15 @@ fn challenge_payload(
     host_id: &str,
     device_id: &str,
     nonce_b64: &str,
+    machine_fingerprint: &str,
 ) -> String {
-    format!("tavern-auth-v1\n{challenge_id}\n{host_id}\n{device_id}\n{nonce_b64}\n")
+    if machine_fingerprint.is_empty() {
+        format!("tavern-auth-v1\n{challenge_id}\n{host_id}\n{device_id}\n{nonce_b64}\n")
+    } else {
+        format!(
+            "tavern-auth-v1\n{challenge_id}\n{host_id}\n{device_id}\n{nonce_b64}\n{machine_fingerprint}\n"
+        )
+    }
 }
 
 fn decode_signing_key(b64: &str) -> Result<SigningKey, CoreError> {

@@ -1,16 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="org.tavernlauncher.dev"
-    android:versionCode="2"
-    android:versionName="0.1.0-dev.2">
+    android:versionCode="10"
+    android:versionName="1.0.0">
 
     <!-- Android 10 (API 29) lower bound, targeting Android 15 (API 35) -->
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="35" />
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
 
     <!-- Release-oriented manifest: debuggable=false, strict loopback-only cleartext config -->
     <application
@@ -33,6 +36,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Native Camera2 QR scanner for desktop pairing -->
+        <activity
+            android:name="org.tavernlauncher.app.QrScanActivity"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:exported="false"
+            android:screenOrientation="portrait" />
 
         <!-- Dedicated local service decoupled from Activity lifecycle (S06) -->
         <service

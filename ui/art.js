@@ -362,3 +362,305 @@ function paint(c, night = false) {
     if (rnd(3) === 0) r(x, y - rnd(6), rnd(2) + 1, 1, night ? "#7ec1c0" : "#ffb92c");
   }
 }
+
+// Pure-JS ISO/IEC 18004 QR Code SVG encoder (Versions 1..20, ECC Level L, Byte mode).
+const qrSvg = (() => {
+  // Per-version ECC-L table: [totalCodewords, ecPerBlock, group1Blocks, group1Data, group2Blocks, group2Data]
+  const V_SPEC = [
+    null,
+    [26, 7, 1, 19, 0, 0],
+    [44, 10, 1, 34, 0, 0],
+    [70, 15, 1, 55, 0, 0],
+    [100, 20, 1, 80, 0, 0],
+    [134, 26, 1, 108, 0, 0],
+    [172, 18, 2, 68, 0, 0],
+    [196, 20, 2, 78, 0, 0],
+    [242, 24, 2, 97, 0, 0],
+    [292, 30, 2, 116, 0, 0],
+    [346, 18, 2, 68, 2, 69],
+    [404, 20, 4, 81, 0, 0],
+    [466, 24, 2, 92, 2, 93],
+    [532, 26, 4, 107, 0, 0],
+    [581, 30, 3, 115, 1, 116],
+    [655, 22, 5, 87, 1, 88],
+    [733, 24, 5, 98, 1, 99],
+    [815, 28, 1, 107, 5, 108],
+    [901, 30, 5, 120, 1, 121],
+    [991, 28, 3, 113, 4, 114],
+    [1085, 28, 3, 107, 5, 108],
+  ];
+  const ALIGN = [
+    [],
+    [],
+    [6, 18],
+    [6, 22],
+    [6, 26],
+    [6, 30],
+    [6, 34],
+    [6, 22, 38],
+    [6, 24, 42],
+    [6, 26, 46],
+    [6, 28, 50],
+    [6, 30, 54],
+    [6, 32, 58],
+    [6, 34, 62],
+    [6, 26, 46, 66],
+    [6, 26, 48, 70],
+    [6, 26, 50, 74],
+    [6, 30, 54, 78],
+    [6, 30, 56, 82],
+    [6, 30, 58, 86],
+    [6, 34, 62, 90],
+  ];
+  const gfMul = (a, b) => {
+    let r = 0;
+    for (let i = 0; i < 8; i++) {
+      if (b & 1) r ^= a;
+      const hi = a & 0x80;
+      a = (a << 1) & 0xff;
+      if (hi) a ^= 0x1d;
+      b >>= 1;
+    }
+    return r;
+  };
+  const rsPoly = (deg) => {
+    let p = [1];
+    let root = 1;
+    for (let i = 0; i < deg; i++) {
+      const next = new Array(p.length + 1).fill(0);
+      for (let j = 0; j < p.length; j++) {
+        next[j] ^= p[j];
+        next[j + 1] ^= gfMul(p[j], root);
+      }
+      p = next;
+      root = gfMul(root, 2);
+    }
+    return p;
+  };
+  const rsRemainder = (data, deg) => {
+    const gen = rsPoly(deg);
+    const rem = new Uint8Array(deg);
+    for (let i = 0; i < data.length; i++) {
+      const factor = data[i] ^ rem[0];
+      rem.copyWithin(0, 1);
+      rem[deg - 1] = 0;
+      for (let j = 0; j < deg; j++) rem[j] ^= gfMul(gen[j + 1], factor);
+    }
+    return rem;
+  };
+  const encodeMatrix = (text) => {
+    const bytes = new TextEncoder().encode(text);
+    let ver = 0;
+    for (let v = 1; v < V_SPEC.length; v++) {
+      const s = V_SPEC[v];
+      const dataCap = s[2] * s[3] + s[4] * s[5];
+      const countBits = v < 10 ? 8 : 16;
+      if (4 + countBits + bytes.length * 8 <= dataCap * 8) {
+        ver = v;
+        break;
+      }
+    }
+    if (!ver) throw Error("配对信息过长，无法生成二维码");
+    const spec = V_SPEC[ver];
+    const dataCap = spec[2] * spec[3] + spec[4] * spec[5];
+    const bits = [];
+    const pushBits = (val, n) => {
+      for (let i = n - 1; i >= 0; i--) bits.push((val >> i) & 1);
+    };
+    pushBits(0b0100, 4); // Byte mode
+    pushBits(bytes.length, ver < 10 ? 8 : 16);
+    for (const b of bytes) pushBits(b, 8);
+    const maxBits = dataCap * 8;
+    pushBits(0, Math.min(4, maxBits - bits.length));
+    while (bits.length % 8) bits.push(0);
+    const data = [];
+    for (let i = 0; i < bits.length; i += 8) {
+      let b = 0;
+      for (let j = 0; j < 8; j++) b = (b << 1) | bits[i + j];
+      data.push(b);
+    }
+    for (let pad = 0; data.length < dataCap; pad++) data.push(pad % 2 === 0 ? 0xec : 0x11);
+
+    const blocks = [];
+    const ecs = [];
+    let off = 0;
+    for (let g = 0; g < 2; g++) {
+      const cnt = spec[2 + g * 2],
+        len = spec[3 + g * 2];
+      for (let i = 0; i < cnt; i++) {
+        const blk = data.slice(off, off + len);
+        off += len;
+        blocks.push(blk);
+        ecs.push(rsRemainder(blk, spec[1]));
+      }
+    }
+    const codewords = [];
+    const maxLen = Math.max(spec[3], spec[5]);
+    for (let i = 0; i < maxLen; i++) for (const b of blocks) if (i < b.length) codewords.push(b[i]);
+    for (let i = 0; i < spec[1]; i++) for (const e of ecs) codewords.push(e[i]);
+
+    const size = ver * 4 + 17;
+    const mod = Array.from({ length: size }, () => new Uint8Array(size));
+    const isFn = Array.from({ length: size }, () => new Uint8Array(size));
+    const setFn = (x, y, v) => {
+      if (x >= 0 && y >= 0 && x < size && y < size) {
+        mod[y][x] = v ? 1 : 0;
+        isFn[y][x] = 1;
+      }
+    };
+    const finder = (cx, cy) => {
+      for (let dy = -4; dy <= 4; dy++)
+        for (let dx = -4; dx <= 4; dx++) {
+          const d = Math.max(Math.abs(dx), Math.abs(dy));
+          setFn(cx + dx, cy + dy, d !== 2 && d !== 4);
+        }
+    };
+    finder(3, 3);
+    finder(size - 4, 3);
+    finder(3, size - 4);
+    for (let i = 0; i < size; i++) {
+      if (!isFn[6][i]) setFn(i, 6, i % 2 === 0);
+      if (!isFn[i][6]) setFn(6, i, i % 2 === 0);
+    }
+    const pos = ALIGN[ver];
+    for (const cy of pos)
+      for (const cx of pos) {
+        if ((cx === 6 && cy === 6) || (cx === 6 && cy === size - 7) || (cx === size - 7 && cy === 6))
+          continue;
+        for (let dy = -2; dy <= 2; dy++)
+          for (let dx = -2; dx <= 2; dx++)
+            setFn(cx + dx, cy + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+      }
+    // Reserve format & dark module
+    for (let i = 0; i <= 8; i++) {
+      if (i !== 6) {
+        isFn[8][i] = 1;
+        isFn[i][8] = 1;
+      }
+      if (i < 8) {
+        isFn[8][size - 1 - i] = 1;
+        isFn[size - 1 - i][8] = 1;
+      }
+    }
+    setFn(8, size - 8, 1);
+    if (ver >= 7) {
+      let rem = ver;
+      for (let i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >> 11) * 0x1f25);
+      const vbits = (ver << 12) | rem;
+      for (let i = 0; i < 18; i++) {
+        const b = (vbits >> i) & 1;
+        const a = size - 11 + (i % 3),
+          c = Math.floor(i / 3);
+        setFn(a, c, b);
+        setFn(c, a, b);
+      }
+    }
+
+    // Place data bits zig-zag
+    let bi = 0;
+    for (let right = size - 1; right >= 1; right -= 2) {
+      if (right === 6) right = 5;
+      for (let vert = 0; vert < size; vert++) {
+        const y = ((right + 1) & 2) === 0 ? size - 1 - vert : vert;
+        for (let j = 0; j < 2; j++) {
+          const x = right - j;
+          if (!isFn[y][x]) {
+            const bit = bi < codewords.length * 8 ? (codewords[bi >> 3] >> (7 - (bi & 7))) & 1 : 0;
+            mod[y][x] = bit;
+            bi++;
+          }
+        }
+      }
+    }
+
+    const maskFns = [
+      (x, y) => (x + y) % 2 === 0,
+      (x, y) => y % 2 === 0,
+      (x, y) => x % 3 === 0,
+      (x, y) => (x + y) % 3 === 0,
+      (x, y) => (Math.floor(y / 2) + Math.floor(x / 3)) % 2 === 0,
+      (x, y) => ((x * y) % 2) + ((x * y) % 3) === 0,
+      (x, y) => (((x * y) % 2) + ((x * y) % 3)) % 2 === 0,
+      (x, y) => (((x + y) % 2) + ((x * y) % 3)) % 2 === 0,
+    ];
+    const applyFormat = (grid, m) => {
+      const fdata = (0b01 << 3) | m; // ECC L = 01
+      let rem = fdata;
+      for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >> 9) * 0x537);
+      const fbits = ((fdata << 10) | rem) ^ 0x5412;
+      for (let i = 0; i <= 5; i++) grid[8][i] = (fbits >> (14 - i)) & 1;
+      grid[8][7] = (fbits >> 8) & 1;
+      grid[8][8] = (fbits >> 7) & 1;
+      grid[7][8] = (fbits >> 6) & 1;
+      for (let i = 9; i < 15; i++) grid[14 - i][8] = (fbits >> (14 - i)) & 1;
+      for (let i = 0; i < 8; i++) grid[8][size - 1 - i] = (fbits >> i) & 1;
+      for (let i = 0; i < 7; i++) grid[size - 1 - i][8] = (fbits >> (14 - i)) & 1;
+    };
+    const penalty = (g) => {
+      let score = 0;
+      for (let y = 0; y < size; y++) {
+        let run = 1;
+        for (let x = 1; x < size; x++) {
+          if (g[y][x] === g[y][x - 1]) {
+            run++;
+            if (run === 5) score += 3;
+            else if (run > 5) score += 1;
+          } else run = 1;
+        }
+      }
+      for (let x = 0; x < size; x++) {
+        let run = 1;
+        for (let y = 1; y < size; y++) {
+          if (g[y][x] === g[y - 1][x]) {
+            run++;
+            if (run === 5) score += 3;
+            else if (run > 5) score += 1;
+          } else run = 1;
+        }
+      }
+      for (let y = 0; y < size - 1; y++)
+        for (let x = 0; x < size - 1; x++)
+          if (g[y][x] === g[y][x + 1] && g[y][x] === g[y + 1][x] && g[y][x] === g[y + 1][x + 1])
+            score += 3;
+      return score;
+    };
+
+    let bestGrid = null,
+      bestScore = Infinity;
+    for (let m = 0; m < 8; m++) {
+      const g = mod.map((row) => row.slice());
+      const fn = maskFns[m];
+      for (let y = 0; y < size; y++)
+        for (let x = 0; x < size; x++) if (!isFn[y][x] && fn(x, y)) g[y][x] ^= 1;
+      applyFormat(g, m);
+      const sc = penalty(g);
+      if (sc < bestScore) {
+        bestScore = sc;
+        bestGrid = g;
+      }
+    }
+    return { size, grid: bestGrid };
+  };
+
+  return (text) => {
+    const { size, grid } = encodeMatrix(text);
+    const pad = 4;
+    const dim = size + pad * 2;
+    let d = "";
+    for (let y = 0; y < size; y++)
+      for (let x = 0; x < size; x++) if (grid[y][x]) d += "M" + (x + pad) + " " + (y + pad) + "h1v1h-1z";
+    return (
+      '<svg class="qr-svg" viewBox="0 0 ' +
+      dim +
+      " " +
+      dim +
+      '" shape-rendering="crispEdges" role="img" aria-label="配对二维码"><rect width="' +
+      dim +
+      '" height="' +
+      dim +
+      '" fill="#ffffff"/><path fill="#111111" d="' +
+      d +
+      '"/></svg>'
+    );
+  };
+})();

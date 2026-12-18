@@ -9,8 +9,10 @@ pub mod install;
 pub mod manifest;
 pub mod pairing;
 pub mod path_guard;
+pub mod remote_proxy;
 pub mod signing;
 pub mod state;
+pub mod tunnel;
 pub mod update;
 
 #[cfg(test)]
@@ -1238,6 +1240,83 @@ mod tests {
                 now + 40
             )
             .is_ok());
+
+        // Admin can connect to unshared ST environments directly (v0.1.0-dev.7 policy)
+        assert!(mgr
+            .authorize(
+                &sess_adm.session_token,
+                RemoteAction::EnterTavern,
+                Some("env-c"),
+                false,
+                now + 40
+            )
+            .is_ok());
+    }
+
+    #[test]
+    fn two_step_pairing_and_machine_fingerprint_binding() {
+        use crate::pairing::{
+            compute_machine_fingerprint, create_pairing_claim_with_fingerprint,
+            sign_auth_challenge_with_fingerprint, HostIdentity, PairingManager,
+        };
+
+        let host = HostIdentity::generate("Desktop-PC");
+        let mut mgr = PairingManager::new(host);
+        let now = 1_700_000_000u64;
+        let inv = mgr.create_invitation_with_candidates(
+            "192.168.137.1:29001",
+            vec!["192.168.137.1:29001".into(), "192.168.1.20:29001".into()],
+            now,
+            180,
+        );
+        let kp = generate_ed25519_keypair("phone-fp");
+        let fp_orig =
+            compute_machine_fingerprint("aid-1", "BrandX", "ModelY", "devZ", "qcom", "salt-1");
+        let fp_cloned =
+            compute_machine_fingerprint("aid-2", "BrandX", "ModelY", "devZ", "qcom", "salt-1");
+        assert_ne!(fp_orig, fp_cloned);
+
+        let claim = create_pairing_claim_with_fingerprint(
+            &inv,
+            "phone-fp",
+            "My Android",
+            &fp_orig,
+            &kp.secret_key_base64,
+        )
+        .unwrap();
+
+        // Step 1: phone submits request -> pending
+        let pending = mgr.submit_pairing_request(claim, now + 5).unwrap();
+        assert_eq!(
+            mgr.pairing_status_for_device("phone-fp", &fp_orig).status,
+            "pending"
+        );
+
+        // Step 2: desktop approves as Standard for env-a
+        let mut envs = BTreeSet::new();
+        envs.insert("env-a".to_string());
+        mgr.approve_pending_request(&pending.request_id, false, envs, now + 10)
+            .unwrap();
+        let st = mgr.pairing_status_for_device("phone-fp", &fp_orig);
+        assert_eq!(st.status, "paired");
+        assert_eq!(st.role, Some(DeviceRole::Standard));
+
+        // Cloned device with stolen private key but different machine fingerprint is rejected!
+        let ch = mgr.issue_challenge("phone-fp", now + 20, 60).unwrap();
+        let bad_resp =
+            sign_auth_challenge_with_fingerprint(&ch, &fp_cloned, &kp.secret_key_base64).unwrap();
+        assert_eq!(
+            mgr.verify_challenge(&bad_resp, now + 21, 3600)
+                .unwrap_err()
+                .code,
+            ErrorCode::SignatureInvalid
+        );
+
+        // Original device with matching machine fingerprint succeeds
+        let ch2 = mgr.issue_challenge("phone-fp", now + 22, 60).unwrap();
+        let ok_resp =
+            sign_auth_challenge_with_fingerprint(&ch2, &fp_orig, &kp.secret_key_base64).unwrap();
+        assert!(mgr.verify_challenge(&ok_resp, now + 23, 3600).is_ok());
     }
 
     // === S13 Tests: Transactional ST bundle update, fault injection, backup rotation ===

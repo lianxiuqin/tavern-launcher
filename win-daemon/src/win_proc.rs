@@ -12,14 +12,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, SetHandleInformation, ERROR_ALREADY_EXISTS,
+    CloseHandle, GetLastError, SetHandleInformation, ERROR_ALREADY_EXISTS, ERROR_BUFFER_OVERFLOW,
     ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
     STILL_ACTIVE,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_LISTENER,
+    GetAdaptersAddresses, GetExtendedTcpTable, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+    GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
+    TCP_TABLE_OWNER_PID_LISTENER,
 };
-use windows_sys::Win32::Networking::WinSock::AF_INET;
+use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 use windows_sys::Win32::System::Console::{
     AttachConsole, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleProcessList,
     SetConsoleCtrlHandler, CTRL_C_EVENT,
@@ -457,4 +459,140 @@ pub fn probe_http_get(
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| format!("Bad HTTP status line: {status_line}"))?;
     Ok((status, body.to_string()))
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Ipv4Candidate {
+    pub ip: String,
+    pub addr: String,
+    pub adapter_name: String,
+    pub is_hotspot: bool,
+}
+
+unsafe fn wide_ptr_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while *ptr.add(len) != 0 && len < 512 {
+        len += 1;
+    }
+    String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+}
+
+/// Enumerates active non-loopback Windows IPv4 addresses suitable for hotspot / LAN pairing.
+/// Preserves Windows Mobile Hotspot (`192.168.137.x`), Wi-Fi, Ethernet, and USB tethering,
+/// while sorting hotspot & physical LAN adapters ahead of virtual/VPN adapters.
+pub fn list_lan_ipv4_candidates(port: u16) -> Vec<Ipv4Candidate> {
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 16 * 1024;
+    let mut buf = vec![0u8; size as usize];
+    let mut ret = unsafe {
+        GetAdaptersAddresses(
+            AF_INET as u32,
+            flags,
+            ptr::null(),
+            buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+            &mut size,
+        )
+    };
+    if ret == ERROR_BUFFER_OVERFLOW {
+        buf.resize(size as usize, 0);
+        ret = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                ptr::null(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut size,
+            )
+        };
+    }
+    if ret != 0 {
+        return Vec::new();
+    }
+
+    let mut ranked: Vec<(u8, Ipv4Candidate)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    while !cur.is_null() {
+        unsafe {
+            let ad = &*cur;
+            // IfOperStatusUp == 1
+            if ad.OperStatus == 1 {
+                let friendly = wide_ptr_to_string(ad.FriendlyName);
+                let desc = wide_ptr_to_string(ad.Description);
+                let lower_desc = format!("{friendly} {desc}").to_ascii_lowercase();
+                let mut uni = ad.FirstUnicastAddress;
+                while !uni.is_null() {
+                    let addr_ref = &*uni;
+                    let sa = addr_ref.Address.lpSockaddr;
+                    if !sa.is_null() && (*sa).sa_family == AF_INET {
+                        let sin = &*(sa as *const SOCKADDR_IN);
+                        let raw_ip = sin.sin_addr.S_un.S_addr.to_ne_bytes();
+                        let [a, b, c, d] = raw_ip;
+                        // Skip loopback (127/8), unspecified (0/8), and APIPA link-local (169.254/16)
+                        if a != 127 && a != 0 && !(a == 169 && b == 254) {
+                            let ip = format!("{a}.{b}.{c}.{d}");
+                            if seen.insert(ip.clone()) {
+                                let is_hotspot = (a == 192 && b == 168 && c == 137)
+                                    || lower_desc.contains("wi-fi direct")
+                                    || lower_desc.contains("hotspot")
+                                    || lower_desc.contains("mobile");
+                                let is_virtual = !is_hotspot
+                                    && (lower_desc.contains("vethernet")
+                                        || lower_desc.contains("hyper-v")
+                                        || lower_desc.contains("wsl")
+                                        || lower_desc.contains("docker")
+                                        || lower_desc.contains("vmware")
+                                        || lower_desc.contains("virtualbox")
+                                        || lower_desc.contains("loopback")
+                                        || lower_desc.contains("tailscale")
+                                        || lower_desc.contains("wintun")
+                                        || lower_desc.contains("singbox")
+                                        || lower_desc.contains("sing-box")
+                                        || lower_desc.contains("mihomo")
+                                        || lower_desc.contains("wireguard")
+                                        || lower_desc.contains("zerotier")
+                                        || lower_desc.contains("clash")
+                                        || lower_desc.contains("meta")
+                                        || lower_desc.contains("vpn")
+                                        || lower_desc.contains("_tun")
+                                        || lower_desc.contains("tap-windows"));
+                                let is_rfc1918 = a == 10
+                                    || (a == 172 && (16..=31).contains(&b))
+                                    || (a == 192 && b == 168);
+                                let prio = if is_hotspot {
+                                    0
+                                } else if is_rfc1918 && !is_virtual {
+                                    1
+                                } else if is_rfc1918 {
+                                    2
+                                } else {
+                                    3
+                                };
+                                ranked.push((
+                                    prio,
+                                    Ipv4Candidate {
+                                        addr: format!("{ip}:{port}"),
+                                        ip,
+                                        adapter_name: if friendly.is_empty() {
+                                            desc.clone()
+                                        } else {
+                                            friendly.clone()
+                                        },
+                                        is_hotspot,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    uni = addr_ref.Next;
+                }
+            }
+            cur = ad.Next;
+        }
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.ip.cmp(&b.1.ip)));
+    ranked.into_iter().map(|(_, item)| item).collect()
 }
